@@ -2,7 +2,8 @@
 
 > Kapsamlı sistem mimarisi: RX/TX yolları, durum makinesi, kripto katmanı, güvenlik savunma katmanları, test kapsamı.
 >
-> **Son güncelleme:** 28 Ekim 2026 · branch `feat/h2-ad-binding` (`b004ae9` + çalışma ağacı).
+> **Son güncelleme:** 20 Kasım 2026 · `main` (`b420adf`): H2/H3 + F2/F5 merge edildi;
+> F4 ertelendi; Android profilinde CET koşullu (`CET_CFLAGS` / `CET_LDFLAGS`).
 > **Not:** Satır referansları yaklaşıktır; güncel konum için sembol adlarını kullanın.
 
 ---
@@ -594,7 +595,7 @@ kurulur.
 ### 7.1 Pattern: XX_25519_ChaChaPoly_BLAKE2b
 
 ```
-Prologue: "Mustafa Kemal Atatürk" (sabit, her iki taraf için aynı — noise.c:505)
+Prologue: "Live Libre or Die" (sabit, her iki taraf için aynı — src/noise.c, `handshake_init()`)
 
 Msg0 (Initiator → Responder):
   e (ephemeral key, 32 byte)
@@ -819,7 +820,7 @@ backend'de: varsayılan `fe_ansi_ops` (statik registration), TUI aktifse
 
 T-02: FE_SYSTEM/FE_ERROR yolları da `atomic_message` ile aynı `ui_strip_ansi`
 temizliğinden geçer; ESC/C0 (TAB hariç) terminal injection'ını engeller.
-K-33 (16 Kasım çalışma ağacı): çıktıda CR/LF boşluğa katlanır, C1 ve bidi
+K-33 (16 Kasım, commit'li): çıktıda CR/LF boşluğa katlanır, C1 ve bidi
 kontrol kodları düşürülür; stdin `ui_strip_input` ile aynı temizliği yapar
 ama satır sonlarını korur. `test_frontend` 19/19, `test_ansi_strip` 19/19,
 `test_attack_chain` 2/2.

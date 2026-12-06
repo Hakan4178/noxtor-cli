@@ -11,8 +11,8 @@
 /*
  * db_init — Veritabanını başlat ve tabloları oluştur
  *
- * @config_dir:    Uygulamanın config dizin yolu — YALNIZCA log/hata mesajı
- *                 için saklanır; path çözümlemede kullanılmaz (fd pinleme var)
+ * @config_dir:    Log mesajları ve SQLite db_path'i üretmek için kullanılır;
+ *                 fd yalnızca openat ile ön-doğrulamadır.
  * @config_dir_fd: main.c:ensure_config_dir'de O_DIRECTORY|O_NOFOLLOW ile
  *                 açılan fd; contacts.db ön-doğrulaması openat() ile bu fd
  *                 üzerinden yapılır (dizin hijack kapalı). fd<0 ise ön-

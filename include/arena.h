@@ -2,7 +2,8 @@
  * arena.h — Secure arena public API
  *
  * Key materyali için mmap + mlock tabanlı arena (MAP_LOCKED kaldırıldı).
- * Normal malloc kullanılmaz — swap'a gitmeyi engeller.
+ * Normal malloc kullanılmaz — mlock ile swap riski azaltılır; mlock
+ * başarısızsa yalnızca NOX_ARENA_STRICT_LOCK modunda hata döner.
  * 16-byte aligned bump allocator (libsodium SIMD uyumu).
  * Guard page'ler buffer overflow'u SIGSEGV'ye çevirir.
  */

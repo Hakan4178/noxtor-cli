@@ -19,7 +19,8 @@
 /* ================================================================
  * SECURE ARENA — Güvenli bellek havuzu
  *
- * Key materyali için mmap + MAP_LOCKED tabanlı arena.
+ * Key materyali mmap + ayrı mlock() tabanlı arenada tutulur
+ * (MAP_LOCKED kullanılmaz).
  * 64 KB RLIMIT_MEMLOCK sınırına uygun.
  * 16-byte aligned bump allocator (libsodium SIMD uyumu).
  *
@@ -108,7 +109,7 @@ struct noise_symmetric_state {
 /* ================================================================
  * NOISE XX — Handshake State
  *
- * XX pattern: → e / ← e, ee, se, s, es / → s, se
+ * XX pattern: → e / ← e, ee, s, es / → s, se
  * Ephemeral key'ler kullanıldıktan sonra derhal silinir.
  * ================================================================ */
 struct noise_handshake {
@@ -320,7 +321,8 @@ struct app_state {
      * özüdür ve cleanup'a kadar yaşamalıdır. 32 byte. */
     uint8_t *my_onion_seed;
 
-    /* Eski tek-peer alanları — ghost mode fallback (Faz 6.3'te kaldırılacak) */
+    /* Kullanılmayan eski tek-peer alanları (ghost mode fallback değil) —
+     * çoklu peer (peers[]) aktif; bunlar kaldırılabilir. */
     struct noise_session *session; /* arena'da veya NULL              */
     struct noise_handshake *hs;  /* aktif handshake veya NULL         */
     struct timespec handshake_start; /* handshake başlangıç zamanı     */
@@ -369,8 +371,8 @@ struct app_state {
     size_t   prompt_display_len; /* prompt'un terminal karakter genişliği */
 
     /* Config yolları — NOX_PATH_MAX yeterli, PATH_MAX stack'i taşırır */
-    char     config_dir[NOX_PATH_MAX]; /* YALNIZCA log/hata mesajı için — path çözümlemede ASLA kullanılmaz; I/O için config_dir_fd kullanılır */
-    int      config_dir_fd;      /* O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, main:ensure_config_dir'de açılır — tüm crypto/db I/O bu fd üzerinden (openat) */
+    char     config_dir[NOX_PATH_MAX]; /* Log/hata mesajı ve tor_data/SQLite path türetiminde kullanılır; hassas dosya I/O'su config_dir_fd üzerinden */
+    int      config_dir_fd;      /* O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, main:ensure_config_dir'de açılır — crypto/db I/O'su openat ile bu fd üzerinden */
     char     identity_path[NOX_PATH_MAX]; /* YALNIZCA log/hata mesajı için — I/O için config_dir_fd + "identity.key" openat */
     char     contacts_path[NOX_PATH_MAX]; /* YALNIZCA log/hata mesajı için — I/O için config_dir_fd + "contacts.db" (db_init) */
 

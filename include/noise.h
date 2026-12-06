@@ -21,7 +21,8 @@
  * NOISE SABİTLERİ
  * ================================================================ */
 
-/* Protokol adı — Initialize'da hash edilir */
+/* Protokol adı — 64 baytdan kısa olduğu için Initialize'da zero-pad edilir
+ * (HASH() uygulanmaz; Noise spec'in kısa-ad kuralı). src/noise.c:symmetric_init. */
 #define NOISE_PROTOCOL_NAME \
     "Noise_XX_25519_ChaChaPoly_BLAKE2b"
 
@@ -86,7 +87,8 @@ ssize_t cipher_decrypt(struct noise_cipher_state *cs,
 /*
  * symmetric_init — SymmetricState başlat
  *
- * Protocol name hash → h, ck
+ * Protokol adı 64 bayttan kısaysa zero-pad ile, değilse BLAKE2b ile h'ye
+ * yazılır; ck h'nin kopyasıdır.
  */
 __attribute__((strub))
 void symmetric_init(struct noise_symmetric_state *ss,
@@ -105,7 +107,8 @@ __attribute__((strub)) ssize_t symmetric_encrypt_and_hash(struct noise_symmetric
                                    const uint8_t *plaintext, size_t pt_len,
                                    uint8_t *out);
 
-/* DecryptAndHash — Çöz + hash'e karıştır */
+/* DecryptAndHash — Çöz + hash'e karıştır; başarısızlıkta h sıfırlanır
+ * ve transcript bir daha kullanılamaz (fail-closed). */
 __attribute__((strub))
 ssize_t symmetric_decrypt_and_hash(struct noise_symmetric_state *ss,
                                    const uint8_t *ciphertext, size_t ct_len,
@@ -204,7 +207,8 @@ nox_err_t handshake_split(struct noise_handshake *hs,
  *
  * @session:   Aktif session
  * @ad:        İlişkili veri — frame header'ın 13 byte ham wire kopyası
- * @ad_len:    AD uzunluğu (FRAME_HEADER_WIRE_SIZE; 0 geçersiz)
+ * @ad_len:    AD uzunluğu; çağıran 13 baytlık ham frame header'ı sağlar.
+ *             API yalnızca boş AD'yi reddeder, uzunluğu zorlamaz.
  * @plaintext: Şifrelenecek mesaj
  * @pt_len:    Plaintext uzunluğu
  * @out:       Çıktı buffer (pt_len + 16 byte MAC)
@@ -253,7 +257,8 @@ nox_err_t handshake_inject_ephemeral(struct noise_handshake *hs,
  * handshake_init_with_prologue — Prologue destekli handshake init
  *
  * Cacophony test vektörleri non-empty prologue kullanır ("John Galt").
- * Production'da handshake_init() boş prologue ile çalışır.
+ * Production'da handshake_init() sabit prologue kullanır
+ * ("Live Libre or Die", src/noise.c); bu API yalnızca test vektörleri içindir.
  */
 nox_err_t handshake_init_with_prologue(struct noise_handshake *hs,
                                         bool initiator,

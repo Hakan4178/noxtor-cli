@@ -246,7 +246,8 @@ void nox_hexdump(log_module_t mod, const char *label,
  * UTILITY MAKROLARI
  * ================================================================ */
 
-/* Dizi eleman sayısı — pointer'da derleme hatası verir */
+/* Dizi eleman sayısı — pointer girdi derleme zamanında yakalanmaz;
+ * yalnızca gerçek dizi ile kullanılmalıdır. */
 #define ARRAY_SIZE(arr)  (sizeof(arr) / sizeof((arr)[0]))
 
 /* Kullanılmayan parametre uyarısını bastır */

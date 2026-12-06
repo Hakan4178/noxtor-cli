@@ -4,8 +4,8 @@
  * Adım 2.1: Global init + temel wrapper'lar
  * Adım 2.2: PIN → Argon2id → master_key → subkeys + identity key yönetimi
  *
- * Tüm key materyali secure arena'da yaşar.
- * Geçici hassas veriler fonksiyon dönüşünde sodium_memzero ile silinir.
+ * Uzun ömürlü key materyali çağıranın secure arena'sında tutulur; geçici
+ * kopyalar sodium_malloc veya stack'te tutulup dönüşte sodium_memzero ile silinir.
  *
  * INVARIANT: Crypto dosya operasyonlarında config_dir string'i hiçbir zaman
  * path çözümlemede kullanılmaz — YALNIZCA log/hata mesajı için saklanır;
@@ -129,6 +129,8 @@ static nox_err_t write_exact(int fd, const void *buf, size_t len)
  * Dosya fsync — EINTR retry
  * INVARIANT: kalıcılık iddiası taşıyan yazım (salt, identity)
  * başarısızlığı FATAL kabul eder — WARN değil.
+ * NOT: dizin fsync'i (fsync_dir) EINVAL/ENOTSUP'ta WARN verip NOX_OK döner;
+ * bu kural dosya fsync'i içindir.
  */
 static nox_err_t fsync_exact(int fd)
 {
@@ -297,7 +299,8 @@ nox_err_t crypto_derive_subkeys(const uint8_t master_key[NOX_KEY_LEN],
  *
  * D1 (onion-key-derived-plan): NOX_SUBKEY_ONION_SEED = 4.
  * D2: mevcut NOX_KDF_CTX "noxtor__" kullanılır — sadece subkey_id ayırır.
- * Seed hiçbir yerde saklanmaz (D3) — her açılışta yeniden türetilir.
+ * Seed diske yazılmaz (D3) — her açılışta yeniden türetilir, ancak süreç
+ * ömrü boyunca app_state.my_onion_seed'de bellekte tutulur.
  * ================================================================ */
 __attribute__((strub))
 nox_err_t crypto_derive_onion_seed(uint8_t onion_seed[32],
@@ -370,9 +373,8 @@ nox_err_t derive_tor_expanded_key(uint8_t expanded_out[64],
  * (v3 adres gömülü pubkey içerir). threat model ve mesaj formatı
  * crypto.h bölümünde belgelendi.
  *
- * Not: network.c'deki eski "libsodium SHA3-256 sunmaz" yorumu
- * yanlıştır — libsodium 1.0.22+ crypto_hash_sha3256 sunar. Ref: https://doc.libsodium.org/doc/advanced/sha-3_hash_function
- * v3 checksum artık zorunludur.
+ * v3 checksum zorunludur ve libsodium 1.0.22+'daki crypto_hash_sha3256
+ * ile hesaplanır. Ref: https://doc.libsodium.org/doc/advanced/sha-3_hash_function
  * ================================================================ */
 
 /* Domain separation — protokol sabiti, DEĞİŞTİRİLEMEZ */

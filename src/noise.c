@@ -89,7 +89,8 @@ void cipher_init_key(struct noise_cipher_state *cs,
  * Nonce encoding: Noise spec says nonce is 8 bytes.
  * ChaChaPoly IETF nonce is 12 bytes: [4 zero bytes][8-byte LE counter]
  */
-// Real attack surface in practice: nonce LE encode (12B, no surface)
+// Real attack surface in practice: nonce rezervasyonu ve tükenme/yeniden kullanım;
+// LE encode'un kendisi sabit dönüşümdür (12B = 4 sıfır + 8B LE sayaç).
 __attribute__((strub))
 __attribute__((optimize("harden-control-flow-redundancy")))
 static void encode_nonce(uint8_t nonce_out[12], uint64_t n) {
@@ -106,7 +107,8 @@ static void encode_nonce(uint8_t nonce_out[12], uint64_t n) {
  * INVARIANT:
  *   UINT64_MAX is never used as an AEAD nonce.
  *   A successful keyed encryption consumes exactly one nonce.
- *   Once reserved, a nonce is never rolled back; no rewind API exists.
+ *   Once reserved, a nonce is never rolled back. cipher_init_key() yeni key
+ *   için sayacı sıfırlar; aynı key ile tekrar kullanımı engelleyen bir API yok.
  *   If AEAD fails after a reservation, that nonce stays consumed.
  *
  * FAILURE PROPERTY:
@@ -283,9 +285,12 @@ void symmetric_mix_hash(struct noise_symmetric_state *ss, const uint8_t *data,
  /*
  * ASSUMPTION: key_len ≤ 128 (Noise’ta key 32/64 ile sınırlı).
  *
- * INVARIANT: key_len > 128 desteklenmiyor. Fail-closed NOX_ERR_CRYPTO (RFC 2104’te HASH(key) yapılır, burada bilerek yapılmaz)
+ * INVARIANT: key_len > 128 desteklenmiyor. Debug derlemede assert ile
+ * sonlandırılır; release derlemede fail-closed NOX_ERR_CRYPTO döner
+ * (RFC 2104’te HASH(key) yapılır, burada bilerek yapılmaz).
  *
- * VERIFICATION: unit boundary (129 → NOX_ERR_CRYPTO), caller static assert.
+ * VERIFICATION: 129-byte sınırı için ayrı bir birim testi yok; mevcut çağrılar
+ * sabit 64-byte (NOISE_HASHLEN) key geçirir.
  */
 
 // Real attack surface in practice: HMAC-BLAKE2b (key>128 fail-closed)

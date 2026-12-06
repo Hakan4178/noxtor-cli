@@ -37,10 +37,11 @@ nox_err_t crypto_hash_blake2b(uint8_t *out, size_t outlen,
  *
  * Akış:
  *   1. PIN + salt → Argon2id → master_key (32 byte)
- *   2. master_key → HKDF-BLAKE2b → db_key, identity_unlock_key, session_key
+ *   2. master_key → libsodium crypto_kdf (BLAKE2b tabanlı KDF, context
+ *      ayrımı) → db_key, identity_unlock_key, session_key
  *
  * Parametreler:
- *   Argon2id: OPSLIMIT_MODERATE, MEMLIMIT_INTERACTIVE
+ *   Argon2id: OPSLIMIT_MODERATE, MEMLIMIT_MODERATE
  *   Aktivist cihazlarda makul hız/güvenlik dengesi.
  * ================================================================ */
 
@@ -102,9 +103,8 @@ nox_err_t derive_tor_expanded_key(uint8_t expanded_out[64],
  * Ed25519 key pair, disk'te secretbox ile şifreli.
  * identity_unlock_key ile encrypt/decrypt edilir.
  *
- * Dosya formatı:
- *   [salt 16B][nonce 24B][encrypted_keypair 64B+MAC 16B]
- *   Toplam: 120 byte
+ * identity.key formatı: [nonce 24B][encrypted_keypair 64B+MAC 16B]
+ *   Toplam: 104 byte — salt ayrı "salt" dosyasında tutulur.
  *
  * INVARIANT: Crypto dosya operasyonlarında config_dir string'i hiçbir zaman
  * path çözümlemede kullanılmaz — YALNIZCA log/hata mesajı için saklanır;

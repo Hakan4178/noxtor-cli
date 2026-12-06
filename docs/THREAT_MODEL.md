@@ -273,7 +273,7 @@ assume. All routing below was traced to `event_loop.c`/`network.c` handlers.
 
   10. **[LOW] Two minor findings alongside the above:**
       - **Hardcoded, non-negotiating prologue.** `handshake_init` mixes a
-        fixed literal string ("Mustafa Kemal Atatürk") into the handshake
+        fixed literal string ("Live Libre or Die") into the handshake
         hash as the Noise prologue, identical for every connection between
         every pair of peers. This is cryptographically harmless — a public
         constant `MixHash`ed the same way by both sides has the same

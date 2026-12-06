@@ -59,20 +59,37 @@ Bu belgede projedeki fuzzer altyapısı, aktif olarak fuzz edilen fonksiyonlar v
 *   **Noise XX State Machine (`handshake_read`)**
     *   **Dosya:** `src/noise.c`
     *   **Harness:** `fuzz/fuzz_handshake.c`
-    *   **Açıklama:** Noise XX el sıkışma mesajlarını (`msg0` / `msg1` / `msg2`) çözen state machine'in parser dayanıklılığını test eder. Girdinin ilk byte'ı kontrol bayrağıdır: initiator/responder, msg_index başlangıcı (0..3; 3 = invalid → STATE error), remote key injection. Production prologue (`"Mustafa Kemal Atatürk"`) kullanılarak code path eşleşmesi sağlanır.
+    *   **Açıklama:** Noise XX el sıkışma mesajlarını (`msg0` / `msg1` / `msg2`) çözen state machine'in parser dayanıklılığını test eder. Girdinin ilk byte'ı kontrol bayrağıdır: initiator/responder, msg_index başlangıcı (0..3; 3 = invalid → STATE error), remote key injection. Production prologue (`"Live Libre or Die"`, `src/noise.c`) kullanılarak code path eşleşmesi sağlanır.
     *   **Amaç:** Truncation, length overflow, malformed token sırası, rastgele remote key, invalid msg_index gibi durumlarda DH hesaplama, MixKey/MixHash, AEAD decrypt ve state machine'in hata yollarının UB / OOB / leak üretmediğini doğrulamak.
 
 ---
 
-## 2. Gelecek Yol Haritası (Eklenecek Hedefler)
+## 2. Diferansiyel ve İkinci Oracle
 
-Gelecekte sisteme entegre edilmesi planlanan fuzz hedefleri listesi:
+*   **`noise_encrypt` / `noise_decrypt` — noise-c referansı**
+    *   **Harness:** `tests/fuzz_noise_differential.c`
+    *   **Referans:** noise-c commit `cfe25410979a87391bb9ac8d4d4bef64e9f268c6` (sabit);
+        kurulum öneki `NOISE_C_PREFIX`, varsayılan `/usr/local`. noise-c autotools kullanır
+        (`autogen.sh` + `configure`), kurulum adımları CI workflow'undadır.
+    *   **Çalıştırma:** `make differential` (karşılaştırma), `make differential-gate`
+        (taze derleme + kanıt kaydı; uyuşmazlıkta exit≠0).
+    *   **CI:** `.github/workflows/differential.yml` — main push, noise ile ilgili
+        PR'lar, haftalık cron ve manuel tetikleme.
 
-*   `[ ]` *(şu an boş — tüm aktif hedefler yukarıda)*
+*   **Noise\* (HACL*) — ikinci oracle spike**
+    *   **Harness:** `tests/noise_star_handshake_spike.c`; çalıştırma: `make noise-star-spike`.
+    *   HACL* repoya girmez; `scripts/build-noise-star.sh` ile pin `349b052` kurulur.
+    *   **Zorunlu kapı değil** — ikinci oracle değerlendirmesidir.
 
 ---
 
-## 3. Çalıştırma Talimatları
+## 3. Gelecek Yol Haritası
+
+*   `[ ]` Yeni planlanan hedef yok; aktif hedefler §1'de, diferansiyel kapı §2'de.
+
+---
+
+## 4. Çalıştırma Talimatları
 
 ### Ön Hazırlık
 AFL++'ın crash'leri gecikmesiz yakalayabilmesi için çekirdek dump mekanizmasını yapılandırın:
@@ -93,4 +110,7 @@ make fuzz-run-stdin_events   # stdin olay akışı ve tamponlama fuzzing'i başl
 make fuzz-run-ctrl           # Tor kontrol protokolü fuzzer'ını başlatır
 make fuzz-run-socks5         # socks5 protokol fuzzer'ını başlatır
 make fuzz-run-handshake      # Noise XX state machine (handshake_read) fuzzer'ını başlatır
+make differential            # noise-c referansıyla bayt-bayt karşılaştırma
+make differential-gate       # kanıt kaydı üretir; uyuşmazlıkta exit≠0 (CI kapısı)
+make noise-star-spike        # opsiyonel HACL* ikinci oracle (HACL* kurulu olmalı)
 ```

@@ -15,9 +15,10 @@
  * Düzeltilen güvenlik açıkları:
  *   P1  — size + NOX_CANARY_LEN integer overflow koruması eklendi
  *   P2  — arena_alloc() alignment + offset overflow koruması eklendi
- *   P3  — arena_restore() sysconf() -1 dönüş değeri koruması eklendi
+ *   P3  — sysconf(_SC_PAGESIZE) hata kontrolü get_page_size()/arena_init() içinde;
+ *         arena_restore() kaydedilmiş page_size kullanır
  *   P4  — arena_restore() canary kontrolü eklendi
- *   P5  — mlock() başarısız → isteğe bağlı STRICT modda abort()
+ *   P5  — mlock() başarısız → NOX_ERR_ALLOC (STRICT mod her derlemede etkin)
  *   P6  — abort() öncesi PR_SET_DUMPABLE=0 ayarlanıyor
  *   P7  — sodium_init() guard eklendi
  *   P8  — explicit_bzero() → sodium_memzero() ile değiştirildi
@@ -92,11 +93,12 @@ static size_t page_align(size_t size, size_t page_size)
 /* ================================================================
  * YARDIMCI — Struct doğrulama (kritik tasarım fix)
  *
- * Zayıf 5 koşul yerine gerçek mapping invariant'ını doğrular:
+ * Zayıf 5 koşul yerine struct alanlarının aritmetik tutarlılığını doğrular:
  *   usable = usable_size + NOX_CANARY_LEN  // page_align'lı
  *   total  = page_size + usable + page_size
  * Ayrıca base alignment ve power-of-two kontrolü yapar.
- * 1TB/2TB gibi tutarlı görünen ama mapping dışı sahte değerleri yakalar.
+ * NOT: çekirdek tarafından gerçekten map edildiği (mincore/msync vb.) ayrıca
+ * doğrulanmaz; tutarlı ama sahte bir struct geçebilir.
  * ================================================================ */
   __attribute__((strub))
   nox_hardbool_t arena_is_valid(const struct secure_arena *a) {
@@ -137,8 +139,8 @@ static size_t page_align(size_t size, size_t page_size)
 /* ================================================================
  * YARDIMCI — Güvenli abort
  *
- * PR_SET_DUMPABLE=0 main'de seccomp ÖNCESİ ayarlandı (fork ile child'a
- * miras kalır).
+ * PR_SET_DUMPABLE=0, main.c'deki early_hardening_init() constructor'ında
+ * main'den önce ayarlanır (fork ile child'a miras kalır).
  *
  * Bu fonksiyon wipe + abort gerçekleştirir.
  * ================================================================ */
@@ -533,6 +535,7 @@ __attribute__((strub))
  * Sıra:
  *   1. Son canary kontrolü
  *   2. Usable + canary alanını sodium_memzero() ile sıfırla
+ *      (en fazla 256 MB; üstü doğrudan munmap ile iade edilir)
  *   3. Memory barrier
  *   4. munmap() — guard page'ler dahil tüm alanı serbest bırak
  *   5. Struct'ı sıfırla

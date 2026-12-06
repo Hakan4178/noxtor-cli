@@ -20,11 +20,11 @@
  * TOR SPAWN & CONTROL PROTOCOL
  *
  * tor_spawn: fork + execvp("tor", ...) ile tor başlatır.
- *   - torrc üretir → config_dir/torrc
+ *   - torrc üretir → config_dir/tor_data_<pid>/torrc
  *   - ControlSocket: AF_UNIX (control.sock)
  *   - SocksSocket: AF_UNIX (socks.sock)
  *   - CookieAuthentication 1
- *   - DataDirectory config_dir/tor_data/
+ *   - DataDirectory config_dir/tor_data_<pid> (PID başına izole dizin)
  *
  * tor_authenticate: Cookie dosyasını okur, hex olarak gönderir + siler.
  * tor_wait_bootstrap: timeout ile %100 bootstrap bekler.

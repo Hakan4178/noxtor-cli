@@ -7,8 +7,8 @@
  * Tüm state geçişleri sm_dispatch() üzerinden yapılır.
  * Geçersiz geçişler NOX_ERR_STATE ile reddedilir ve loglanır.
  *
- * Faz 6.3'te peer_state_t, peer_session struct'ına taşınarak
- * çoklu oturum desteği sağlanacaktır.
+ * peer_state_t artık peer_session içindedir; çoklu oturum desteği
+ * Faz 6.3'te tamamlandı.
  */
 
 #ifndef PARANOID_STATE_MACHINE_H
