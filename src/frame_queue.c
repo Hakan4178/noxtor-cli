@@ -113,7 +113,8 @@ nox_err_t frame_queue_flush(struct app_state *state, struct peer_session *ps) {
       continue;
 
     /* w == 0 veya kalıcı hata. Nonce tüketilmiş olabilir; frame
-     * düşürülemez, kısmi frame resync edilemez → oturum kapanır. */
+     * düşürülemez, kısmi frame resync edilemez. state mevcutsa disconnect
+     * dispatch edilir; state yoksa yalnızca NOX_ERR_IO döner. */
     const char *why = (w == 0) ? "write 0 döndü" : strerror(errno);
     char reason[192];
     if (s->off == 0)

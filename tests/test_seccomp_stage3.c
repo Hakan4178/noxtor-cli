@@ -225,6 +225,24 @@ static void test_prctl_nonewprivs_allow(void) {
   _exit(1);
 }
 
+/* ── int argüman üst-bit bypass regresyonları (ARG_INT_EQ) ──
+ * Stage 3 allowlist'i AF_UNIX NE kuralı üst biti zaten doğru kordu; bu
+ * testler regresyonu (ve prctl blocked[]'ın stage 3'te de geçerli
+ * olduğunu) kilitler. libc wrapper'ı int parametreyi kestiği için ham
+ * syscall() kullanılır. */
+static void test_socket_inet_hi32_bypass(void) {
+  if (apply_stage3() < 0) _exit(2);
+  long r = syscall(SYS_socket, 0x100000002ULL, SOCK_STREAM, 0);
+  if (r >= 0) close((int)r);
+  _exit(1);
+}
+
+static void test_prctl_dumpable_hi32_bypass(void) {
+  if (apply_stage3() < 0) _exit(2);
+  syscall(SYS_prctl, 0x100000000ULL | PR_SET_DUMPABLE, 1UL, 0, 0, 0);
+  _exit(1);
+}
+
 /* ── fs/kanal ek testleri ── */
 
 static void test_symlink(void) {
@@ -618,6 +636,10 @@ int main(void) {
   run("prctl(PR_SET_DUMPABLE)         ", test_prctl_dumpable_kill, 1);
   run("prctl(PR_SET_PTRACER)          ", test_prctl_ptracer_kill, 1);
   run("prctl(PR_SET_NO_NEW_PRIVS)     ", test_prctl_nonewprivs_allow, 0);
+
+  /* int argüman üst-bit bypass (ARG_INT_EQ regresyonu) */
+  run("socket(0x1_0000_0002) bypass   ", test_socket_inet_hi32_bypass, 1);
+  run("prctl(0x1_0000_0004) bypass    ", test_prctl_dumpable_hi32_bypass, 1);
 
   /* W^X: executable bellek yaratma */
   run("mprotect(PROT_READ|PROT_EXEC)   ", test_mprotect_exec, 1);

@@ -59,7 +59,7 @@ static void fe_tui_emit(void *ctx, const struct fe_event *ev)
         tui_refresh_all(state);
         break;
     default:
-        break;   /* bilinmeli tip → sessiz (strict socket fazında) */
+        break;   /* bilinmeyen fe_event tipi → sessiz yok sayılır */
     }
 }
 

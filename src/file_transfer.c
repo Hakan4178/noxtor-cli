@@ -275,9 +275,10 @@ void file_transfer_start(struct app_state *state, const char *filepath) {
   memcpy(path_copy, filepath, path_len + 1);
 
   /* [CodeQL #1 — TOCTOU] ÖNCE aç, SONRA fstat ile kontrol et.
-   * stat()+open() yerine open()+fstat() — TOCTOU penceresi kaldırıldı.
+   * stat()+open() yerine open()+fstat() — stat/open yarışı kapanır.
    * CodeQL #10 cpp/path-injection: filepath kullanıcıdan geliyor (/file <path>).
-   * O_NOFOLLOW ile symlink traversal engelleniyor, dosya user'ın yetkisi dahilinde. */
+   * O_NOFOLLOW yalnızca son bileşeni kapsar; ara dizin symlink'leri, sahiplik
+   * ve hash↔gönderim arası içerik değişimi ayrıca doğrulanmaz. */
   assert(path_len > 0 && path_len < sizeof(path_copy));
   int file_fd = open(path_copy, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (file_fd < 0) {
@@ -298,8 +299,8 @@ void file_transfer_start(struct app_state *state, const char *filepath) {
   }
 
   /* TOCTOU koruması: hash hesaplama ve gönderim arasında dosya
-   * değiştirilmesin. LOCK_SH (paylaşımlı kilit) — diğer okumalara
-   * izin verir ama yazmayı/truncate'ı engeller. */
+   * değiştirilmesin. LOCK_SH (paylaşımlı kilit) yalnız işbirlikçi yazarlara
+   * karşı koruma sağlar; truncate/büyüme garanti etmez (advisory flock). */
   if (flock(file_fd, LOCK_SH) != 0) {
     ui_print_error(state, "Dosya kilitlenemedi: %s", strerror(errno));
     close(file_fd);
@@ -545,8 +546,8 @@ void file_transfer_handle_tx(struct app_state *state, struct peer_session *ps) {
     }
 
     ps->tx_file.sent_bytes += (uint64_t)r;
-    /* Son chunk'ta %100 basma: frame'ler henüz wire'a çıkmadı.
-     * Tamamlanma tx_finish_if_drained() içinde, kuyruk boşalınca. */
+    /* %100 yalnızca son chunk commit edilip kuyruk boşaldığında basılır
+     * (tx_finish_if_drained); bu dalda sent_bytes < total_size iken basılmaz. */
     if (ps->tx_file.sent_bytes < ps->tx_file.total_size) {
       ui_print_progress(state, ps->tx_file.filename,
                         ps->tx_file.sent_bytes,
@@ -809,7 +810,8 @@ nox_hardbool_t file_transfer_handle_rx(struct app_state *state, struct peer_sess
     clock_gettime(CLOCK_MONOTONIC, &ps->rx_file.last_chunk_ts);
 
     if (ps->rx_file.received_bytes >= ps->rx_file.expected_size) {
-      /* C-6 FIX: Defense-in-depth — boyut tutarlılığı kontrolü */
+      /* C-6 FIX: boyut tutarlılığı kontrolü — yukarıdaki >= abort'u nedeniyle
+       * bu dal tekrar niteliğindedir (erişilemez). */
       if (ps->rx_file.received_bytes != ps->rx_file.expected_size) {
         NOX_WARN(LOG_MOD_MAIN, "received_bytes(%lu) != expected_size(%lu)",
                  (unsigned long)ps->rx_file.received_bytes,
@@ -830,7 +832,8 @@ nox_hardbool_t file_transfer_handle_rx(struct app_state *state, struct peer_sess
       }
 
       /* PATCH: HIGH‑1 — fd kapatıldıktan hemen sonra -1 yap */
-      /* M-7 FIX: Hash bellektedir; close() öncesi fsync diske garanti verir */
+      /* M-7 FIX: Hash bellektedir; close() öncesi fsync çağrılır, başarısızlık
+       * yalnızca WARN verilir ve dosya yine başarılı sayılır. */
       if (ps->rx_file.fd >= 0) {
           if (fsync(ps->rx_file.fd) != 0)
               NOX_WARN(LOG_MOD_MAIN, "dosya fsync başarısız: %s", strerror(errno));
@@ -840,7 +843,8 @@ nox_hardbool_t file_transfer_handle_rx(struct app_state *state, struct peer_sess
 
       /* C-1 FIX: memcmp -> sodium_memcmp (sabit zamanlı) */
       if (sodium_memcmp(final_hash, ps->rx_file.expected_hash, 32) == 0) {
-        /* M-7 FIX: dizin fsync — güç kesintisinde dosya adı kaydının kalıcılığı */
+        /* M-7 FIX: dizin fsync çağrılır; başarısızlık WARN ile uyarılır,
+         * kalıcılık garanti edilmez. */
         if (state->downloads_dir_fd >= 0 && fsync(state->downloads_dir_fd) != 0)
             NOX_WARN(LOG_MOD_MAIN, "downloads dizin fsync başarısız: %s",
                      strerror(errno));

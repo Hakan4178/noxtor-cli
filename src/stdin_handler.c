@@ -394,8 +394,8 @@ nox_err_t queue_segmented_message(const char *recipient_onion, const char *msg) 
 /* ================================================================
  * TOFU KULLANICI YANITI — tek karar noktası
  *
- * process_line 'y'/'n' yolundan ve GTK geçişinde frontend callback'inden
- * (tofu_accept_request) çağrılır. C2 token kontrolü burada: prompt
+ * Tek karar noktası process_line 'y'/'n' yanıtıdır (tofu_user_response).
+ * C2 token kontrolü burada: prompt
  * anındaki örnek (epoch + fp snapshot) ile güncel örnek eşleşmezse ret +
  * re-arm. Çoklu bekleyen bağlantı varsa hiçbirine karar verilmez.
  * ================================================================ */
@@ -614,8 +614,8 @@ void process_line(struct app_state *state, const char *line) {
       target_ps->fd = peer_fd;
       snprintf(target_ps->peer_onion, sizeof(target_ps->peer_onion), "%s", target);
       /* H-1 FIX: dial hedefini AYRI alanda sakla — peer_onion handshake
-       * claim'iyle ezilebilir (event_loop :238), connect_target ezilmez.
-       * Parse'de strcmp(claim, dial) karşılaştırması bunu kullanır. */
+       * claim'iyle ezilebilir; connect_target ezilmez. event_loop.c'deki
+       * strcmp(claim, connect_target) karşılaştırması bunu kullanır. */
       snprintf(target_ps->connect_target, sizeof(target_ps->connect_target), "%s", target);
       if (epoll_add_fd(state->epoll_fd, peer_fd) != NOX_OK) {
         NOX_ERROR(LOG_MOD_MAIN, "epoll_ctl ADD başarısız — bağlantı iptal");

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * log.c — noxtor-cli renkli log altyapısı
  *
- * Tüm çıktı stderr'e gider. stdout mesajlaşma için temiz kalır.
+ * Terminal modunda çıktı stderr'e gider, stdout mesajlaşma için temiz kalır;
+ * TUI aktifse mesaj TUI sohbet tamponuna yazılır.
  * Release build'de LOG_LEVEL_DEBUG çağrıları derlenmeden çıkar
  * (common.h'deki makro ile).
  *
@@ -240,7 +241,8 @@ void nox_hexdump(log_module_t mod, const char *label,
  * HATA KODU → STRING
  *
  * F-1 FIX: Tüm nox_err_t enum değerleri eklendi.
- * NOT: default case yok — -Wswitch-enum ile tüm case'ler zorunlu.
+ * NOT: tüm enum değerleri ayrıca listelenir; bilinmeyen değer için
+ * default "bilinmeyen hata kodu" döner.
  * ================================================================ */
 const char *nox_strerror(nox_err_t err)
 {
@@ -277,7 +279,8 @@ const char *nox_strerror(nox_err_t err)
  *   1. Minimum NOX_PIN_MIN_LEN (8) byte
  *   2. Maksimum NOX_PIN_MAX_LEN (128) byte
  *   3. Embedded null byte yasak (binary injection)
- *   4. Sadece printable ASCII + UTF-8 continuation bytes
+ *   4. NUL, C0 kontrol karakterleri ve DEL reddedilir; 0x80-0xFF
+ *      (UTF-8 dâhil tüm yüksek byte'lar) passthrough'dur.
  *
  * B-1 FIX: Döngü düzeyinde sabit zamanlı karakter kontrolü.
  * Erken çıkış yok, tüm karakterler her zaman taranır.

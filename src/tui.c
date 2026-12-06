@@ -12,7 +12,8 @@
  *   Sistem    → amber    0xC9970F
  *   [!] Hata  → kırmızı  0xD21826
  *   Sidebar   → teal     0x226979
- *   Zaman     → koyu mavi 0x1F4175
+ *   Zaman     → koyu mavi 0x1F4175 (TC_TIMESTAMP tanımlı ama TUI sohbetinde
+ *              zaman damgası çizilmez — palet maddesi kullanılmıyor)
  */
 
 #ifdef HAVE_TERMBOX

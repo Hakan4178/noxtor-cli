@@ -849,7 +849,7 @@ Noxtor-verifiable property.
 | Handshake prologue (`noise.c`) | Protocol-version binding / downgrade protection | Fixed literal string mixed via `MixHash` | ⚠️ harmless but provides no actual version-binding value — see §4.2.10 |
 | Handshake write-path bounds checking (`noise.c`) | Output buffer overflow on `write_msgN` | None — relies on caller sizing `out` correctly | ⚠️ safe today (fixed-size payloads), inconsistent with read-path rigor — see §4.2.10 |
 | State machine transition safety (`state_machine.c`) | Centralized, auditable connection-state handling | Static transition table + action functions | 🔴 6 of 8 actions are no-op stubs; real logic lives in `event_loop.c` unconditionally — see residual risks |
-| TOFU confirmation identity binding | Confirming trust for the correct peer, not a slot-recycled impostor | `ps->state == ST_TOFU_PENDING` gate + `if (!ps->hs)` guard | ⚠️ unconfirmed — depends on `stdin_handler.c`, see residual risks (highest-priority open question) |
+| TOFU confirmation identity binding | Confirming trust for the correct peer, not a slot-recycled impostor | `ST_TOFU_PENDING` scan (not `ACTIVE_PEER`) + single-pending guard + `tofu_epoch`/`tofu_prompt_fp` snapshot in `tofu_user_response` | ✅ tested — C2 binding, see §7 E9 closure; `tests/test_tofu_epoch.c` 11/11 |
 | Seccomp (3-stage) | Post-exploitation escalation | Progressive syscall filtering; from stage 3 `socket()` is allow-listed to **AF_UNIX only**, so no other address family (IP, raw, netlink, PPPoX, RDMA, TIPC, …) can be created — blocks clearnet exfil after stage 3 | ✅ implemented |
 | Ghost Mode | Forensic recovery | Disables SQLite, no persistent trace | ⚠️ scope needs source verification |
 | Contact/message/queue at-rest encryption (`database.c`) | Forensic recovery when Ghost Mode is off | `crypto_secretbox_easy` (XSalsa20-Poly1305) under PIN-derived `db_key`; `PRAGMA secure_delete=ON` | ✅ confirmed — meaningfully stronger baseline than Ghost-Mode-only; WAL/SSD caveats apply (§4.3.4) |
@@ -857,7 +857,7 @@ Noxtor-verifiable property.
 | Queue decrypt-failure handling (`database.c`) | Corrupted/tampered queued-message detection | MAC-verified decrypt, warn + delete on failure | ⚠️ same destructive path for tampering and transient failure — see §4.3.5 |
 | Parser fuzzing | Memory corruption via malformed input | All external-input parsers fuzz-tested | ✅ ongoing, coverage TBD |
 | UI output sanitization (`frontend.c`, eski adıyla `ui.c`) | Terminal escape injection from peer message content | `ui_strip_ansi` on plain-terminal path (guard now present) | ✅ OOB fixed (§4.2.1 RESOLVED); ⚠️ still not applied on TUI path (§4.2.2) |
-| TOFU prompt (in-band) | Impersonation on first contact — trust decision | `ST_TOFU_PENDING` gate + `EV_TOFU_ACCEPTED/REJECTED` + `action_tofu_accept` | ✅ implemented — binding correctness is the open question (see §7, highest priority) |
+| TOFU prompt (in-band) | Impersonation on first contact — trust decision | `ST_TOFU_PENDING` gate + `EV_TOFU_ACCEPTED/REJECTED` + `action_tofu_accept` | ✅ implemented + identity-bound (E9 closed 2026-11-20, §7) |
 | Out-of-band peer verification (QR / safety number) | MITM on first contact even with correct TOFU UX | — | ❌ not yet implemented (README-listed gap) — see §4.7 |
 | obfs4 / Snowflake | Censorship / DPI blocking | Bridge support | 🟡 help-wanted per README |
 | Control-channel response validation (`network.c`) | Compromised/malicious Tor process or control socket (S3) | `parse_service_id` strict format re-validation; cookie size check; response length/line caps | ✅ implemented |
@@ -923,34 +923,23 @@ Noxtor-verifiable property.
   table — which undercuts the "table is the single source of truth"
   design this file is built around), or the state is vestigial and should
   be removed for clarity. `[TODO: verify in stdin_handler.c]` — same file
-  as the higher-priority TOFU-binding question below, so worth checking
+  as the now-resolved TOFU-binding question below, so worth checking
   in the same pass.
-- **[HIGH-priority open question for `stdin_handler.c`] Does the TOFU
-  yes/no confirmation bind to the specific peer session that generated the
-  prompt, or to "whichever peer slot is currently active"?** This matters
-  because `action_tofu_accept` is only reachable while `ps->state ==
-  ST_TOFU_PENDING`, but peer slots are recycled — `event_loop.c` searches
-  for `ps->fd == -1 && ps->state == ST_IDLE` when accepting new inbound
-  connections — and the TOFU decision window is 2 minutes
-  (`event_loop.c`'s TOFU timeout). If the confirmation handler dispatches
-  via `sm_dispatch_active()` (i.e. against whatever peer is currently
-  "active") rather than against a captured reference to the specific
-  session that showed the prompt, then: peer A triggers a TOFU/key-change
-  prompt → peer A disconnects (via `EV_PEER_DISCONNECTED`, which correctly
-  resets that slot to `ST_IDLE` and wipes `tofu_*` fields) → a different
-  peer C connects and is assigned the same now-free slot, entering its
-  *own* legitimate `ST_TOFU_PENDING` → the user, unaware, finally answers
-  "y" to what they believe is still peer A's prompt → the confirmation
-  silently applies to peer C's key instead. This would defeat the TOFU/
-  key-change-warning UX (the "Sender/peer authentication" asset in §2)
-  precisely in the scenario it exists to catch. `action_tofu_accept`'s own
-  `if (!ps->hs)` guard suggests *some* disconnect-during-TOFU race was
-  considered, but as traced through the transition table, that specific
-  check looks unreachable via the normal cleanup path (cleanup already
-  nulls `ps->hs` and resets state to `ST_IDLE`, which has no
-  `EV_TOFU_ACCEPTED` transition at all) — so it may be guarding a
-  different, narrower case than the slot-reuse scenario above. **This is
-  the single most important thing to check in `stdin_handler.c` next.**
+- **[RESOLVED 2026-11-20 — E9] TOFU yes/no binding.** The original concern:
+  whether the confirmation dispatches via `sm_dispatch_active()` (whichever
+  slot is active) rather than the session that raised the prompt, letting a
+  slot-recycled peer inherit another peer's decision within the 2-minute
+  TOFU window. Code review confirms the C2 mechanism instead:
+  `tofu_user_response` (`stdin_handler.c:402`) scans `ST_TOFU_PENDING`
+  peers and never uses `ACTIVE_PEER`; exactly one pending peer is required
+  (>1 pending → no decision); `action_tofu_accept` compares the prompt-time
+  `tofu_epoch` + `tofu_prompt_fp` snapshot and rejects + re-arms on
+  mismatch (`state_machine.c:400/418`); cleanup clears the token only for
+  its owning peer (`state_machine.c:306-309`). Regression coverage in
+  `tests/test_tofu_epoch.c` (11/11): stale `y`, separate epoch/fp
+  mismatches, slot reuse, multiple pending, active-slot vs pending-peer,
+  and the real accept path. Remaining TOFU gap is out-of-band key
+  verification (planned, §6).
 - **New from `event_loop.c`:** failed MAC verification on `NOX_MSG_TEXT`
   frames produces zero signal (no log, no user-visible warning) — see
   §4.2.6. This is currently the most actionable finding across all files
@@ -1047,12 +1036,12 @@ maintainer's fix-order suggestion, not a CVSS score — adjust after
 | Rank | Finding | Asset(s) hit | Likelihood | Impact | Current status |
 |---|---|---|---|---|---|
 | **1** | **Silent MAC-failure swallow** (§4.2.6, `event_loop.c:372`) — `NOX_MSG_TEXT` decrypt fail has no `else` (no log, no UI, no `sm_dispatch`) | Message integrity (§2) — tamper probing leaves zero trace | High (any on-path / malicious relay can inject at correct `seq`) | High (integrity detection completely bypassed) | 🔴 Open — most actionable |
-| **2** | **TOFU slot-recycling race** (§7, highest-priority open question) — `y/n` may bind to "active slot" not the prompting session; 2-min window + slot reuse | Sender authentication (§2) — TOFU UX defeated exactly when needed | Medium (requires peer A disconnect + peer C connect in window + user timing) | High (wrong peer silently trusted) | ❓ Unconfirmed — needs `stdin_handler.c` verification (next) |
+| **2** (closed) | **TOFU slot-recycling race** (§7) — `y/n` binding to the prompting session; 2-min window + slot reuse | Sender authentication (§2) — TOFU UX defeated exactly when needed | Medium (requires peer A disconnect + peer C connect in window + user timing) | High (wrong peer silently trusted) | ✅ Closed 2026-11-20 — `tofu_user_response` targets the single pending peer + epoch/fp snapshot; `tests/test_tofu_epoch.c` 11/11 |
 | **3** | **`recv_buf`-full spurious disconnect** (§4.2.7, `event_loop.c:164`) — checks `ps->fd>=0` not `recv_pos` after drain | Availability — peer-triggerable / legitimate-traffic disconnect | Medium (craft sizes to fill buffer exactly) | Medium (DoS, no confidentiality loss) | ⚠️ Open |
 | **4** | **TUI-path missing ANSI sanitize** (§4.2.2, `src/frontend.c` — eski adıyla `src/ui.c:453`) — raw peer content → `tui_chat_append` without `ui_strip_ansi` | UI integrity (misrender; future renderer could become escape injection) | Low-Med (requires future renderer change or termbox2 assumption break) | Low (today) → High (if renderer changes) | ⚠️ Open — fix is "sanitize before branch" |
 | **5** | **Forensic `tor.log` on ungraceful exit** (§4.3.2) — `tor.log` survives `SIGKILL`/crash until next run | Plausible deniability / metadata (§2) — timestamped HS activity recoverable | Medium (physical seizure after crash) | Medium (metadata only, content stays encrypted under `db_key`) | ⚠️ Known — shutdown-path-only cleanup |
 
-`[TODO: maintainer — confirm this ordering; after `stdin_handler.c` review, #2 may move to #1 if the binding is indeed per-active-slot. Add CVSS/DREAD scores if funders require them; otherwise this ordered list is sufficient for planning.]`
+`[TODO: maintainer — confirm this ordering; #2 (TOFU slot-recycling) was closed 2026-11-20, so the ranking now reflects the remaining open items. Add CVSS/DREAD scores if funders require them; otherwise this ordered list is sufficient for planning.]`
 
 ## 8. Audit Status
 
@@ -1107,10 +1096,11 @@ code and report vulnerabilities responsibly.
   vacuous for those paths); documented the implicit, unenforced
   recursive-dispatch invariant in `action_tofu_accept`; noted
   `ST_CONNECTING` has no transition leading into it anywhere in the
-  table; raised what is currently the single highest-priority open
+  table; raised what was then the single highest-priority open
   question — whether TOFU yes/no confirmation binds to the specific
   originating peer session or to "whichever slot is active," given peer
-  slots are recycled within the 2-minute TOFU window.
+  slots are recycled within the 2-minute TOFU window (closed 2026-11-20,
+  see entry below).
 - **2026-08-26 7.KRITIK-ish — File RX duplicate METADATA state bug (FIXED, TODO v2):** `src/file_transfer.c:548` `if (!active && pt_len==305 && "METADATA")` tek koşulda birleşik olduğundan `active==true` iken gelen ikinci `METADATA` frame'i `else if(active)` DATA yoluna düşüp plaintext `METADATA\0+filename+size+hash` (305B) dosyaya yazılıyordu. Minimal fix uygulandı: `bool is_metadata` önce bak, `if(is_metadata){ if(active) goto rx_abort; ...}` (`src/file_transfer.c:547`). **TODO v2 (wire breaking):** `NOX_MSG_FILE` tek tip (`include/types.h:48`) içinde METADATA vs DATA ayrımı sadece payload sniff (`305` + magic) ile yapılıyor — 305 byte'lık bir DATA chunk'ı tesadüfen `METADATA` ile başlarsa sahte METADATA sayılabilir. Doğru tasarım frame subtype'ının header'da olmasıdır (`frame_header` `type` genişlet veya `subtype` byte ekle, `include/network.h:122` `13→14` byte, `NOX_STATIC_ASSERT` kırılır) — her iki taraf aynı anda güncellenmeli, eski peer'larla uyumsuz. Track as **Known Issue / v2 breaking change**, şimdilik A fix'i yeterli.
 - **2026-08-23 sync (this edit — keeps old format, adds stubs):**
   - Refreshed stale parts against current codebase: `architecture.md` already
@@ -1128,9 +1118,20 @@ code and report vulnerabilities responsibly.
     content execution = user responsibility per maintainer), §4.8
     pre-hardening race window, §7.1 Top-5 Risk Prioritization (ordered list,
     maintainer-confirmed priority: silent MAC-failure #1, TOFU slot-recycling
-    #2).
+    #2 — TOFU #2 since closed, see 2026-11-20 entry).
   - No source-code changes; all new sections are `[DRAFT STUB]` with
     `[TODO: maintainer — ...]` markers for your review.
+- **2026-11-20 — E9 closed (TOFU `y/n` binding):** Verified that
+  `tofu_user_response` (`stdin_handler.c:402`) decides against the single
+  `ST_TOFU_PENDING` peer, not `ACTIVE_PEER`; multiple pending prompts
+  produce no decision. Accept requires the prompt-time `tofu_epoch` +
+  `tofu_prompt_fp` snapshot and rejects + re-arms on mismatch
+  (`state_machine.c:400/418`); cleanup clears only the owning peer's token
+  (`state_machine.c:306-309`). Added active-slot-vs-pending-peer and
+  multiple-pending regressions; `tests/test_tofu_epoch.c` now 11/11
+  (stale `y`, epoch/fp mismatch, slot reuse, real accept path included).
+  §6 rows and §7/§7.1 updated. Remaining TOFU gap: out-of-band key
+  verification (planned).
 - Still pending source review: `main.c` (full), `arena.c`, `stdin_handler.c`
-  (now the top priority — TOFU binding, `ST_CONNECTING` entry, §7.1 #2),
+  (TOFU binding E9 closed 2026-11-20; `ST_CONNECTING` entry still open),
   `file_transfer.c` (quota + chunk handling for §4.7/§7.1).

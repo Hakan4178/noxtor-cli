@@ -32,10 +32,12 @@
  *   5.  Config dizin bootstrap
  *   6.  PIN oku (echo kapalı)
  *   7.  RLIMIT_MEMLOCK
- *   8.  Arena init · 8b. dumpable · 8d. CAP_NET_RAW
+ *   8.  Arena init · 8d. CAP_NET_RAW
+ *       (8b. dumpable artık early_hardening_init constructor'ında)
  *   9.  Salt yükle/oluştur · 9b. key derivation
  *   10. Subkey türetimi
- *   11. Identity key + Curve25519 · 11b. seccomp stage 1 (constructor)
+ *   11. Identity key + Curve25519
+ *       (11b. seccomp stage 1 main'den önce constructor'da yüklenir)
  *   12. Transport seçimi
  *   13. Tor spawn · 13b. TUI init + seccomp stage 2
  *   14. Tor auth + bootstrap (120s)
@@ -268,8 +270,8 @@ static nox_err_t resolve_config_paths(struct app_state *state) {
     home = pw->pw_dir;
   }
 
-  /* Config dizin yolu — YALNIZCA log/hata mesajı için saklanır;
-   * path çözümlemede ASLA kullanılmaz; tüm I/O config_dir_fd (openat) üzerinden */
+  /* Config dizin yolu — log mesajları, tor_data ve SQLite path türetiminde
+   * kullanılır; hassas dosya I/O'su config_dir_fd üzerinden openat ile yapılır. */
   int ret = snprintf(state->config_dir, sizeof(state->config_dir), "%s/%s",
                      home, PARANOID_CONFIG_DIR);
   if (ret < 0 || (size_t)ret >= sizeof(state->config_dir)) {
@@ -431,7 +433,8 @@ static nox_err_t ensure_config_dir(struct app_state *state) {
  * BUFSIZ heap tamponu hiç oluşmaz; kernel read() doğrudan arayanın
  * sodium_malloc sayfasına yazar (guard page + mlock). Kısmi read imkânsız
  * (1 byte'lık çağrılar), EINTR'da retry, cap dolduysa truncation bildirilir.
- * Dönüş: 0 = tam satır (NUL-terminated, \r\n strip'li), -1 = hata/EOF/truncation. */
+ * Dönüş: 0 = tam satır veya EOF'ta okunan kısmi satır (NUL-terminated,
+ * \r\n strip'li); -1 = boş EOF, hata veya truncation. */
 static int read_line_secure(char *buf, size_t cap) {
   size_t n = 0;
   while (n + 1 < cap) {
@@ -947,8 +950,8 @@ int main(int argc, char *argv[]) {
      * veya seccomp stage 3 yüklendikten SONRA yapılırsa sessizce UTC'ye
      * düşebilir veya EACCES alabilir. tzset() erken çağrılırsa zaman dilimi
      * önceden çözümlenir ve sonraki sandbox kısıtlamalarından etkilenmez.
-     * İlk localtime_r çağrısı step 1'deki log sistemi — bu yüzden ondan
-     * önce gelmeli. */
+     * Not: mevcut kodda ilk NOX_INFO (tzset'ten önce) timestamp kullanır;
+     * kural gereği tzset ilk log çağrısının önüne taşınmalıdır. */
     tzset();
 
     /* ── 2. Signal handler'lar ─────────────────────────── */

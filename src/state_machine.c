@@ -7,7 +7,8 @@
  *   - Tablo statik, const — derleme zamanında doğrulanabilir.
  *   - Linear search — tablo küçük (~30 entry), O(n) yeterli.
  *   - Action fonksiyonları NOX_OK dönerse state geçişi uygulanır.
- *   - Recursive dispatch desteklenir (max 1 seviye: HS → SESSION).
+ *   - Action'lar sm_dispatch()'i tekrar çağırabilir; kodda derinlik sınırı
+ *     yoktur (mevcut yollar HS → IDLE; action_session_up bir stub'dur).
  */
 
 #include "state_machine.h"
@@ -155,7 +156,7 @@ static const state_transition_t transitions[] = {
   { ST_FILE_TX,        EV_FILE_DONE,           ST_ACTIVE,         action_file_end     },
   { ST_FILE_RX,        EV_FILE_DONE,           ST_ACTIVE,         action_file_end     },
 
-/* ── Her Durumdan Disconnect ───────────────────────────────────── */
+/* ── ST_CONNECTING..ST_FILE_RX için Disconnect (ST_IDLE yok) ────── */
   { ST_CONNECTING,     EV_PEER_DISCONNECTED,   ST_IDLE,           action_cleanup      },
   { ST_HANDSHAKE_INIT, EV_PEER_DISCONNECTED,   ST_IDLE,           action_cleanup      },
   { ST_HANDSHAKE_RESP, EV_PEER_DISCONNECTED,   ST_IDLE,           action_cleanup      },
@@ -484,8 +485,9 @@ static nox_err_t action_tofu_accept(struct peer_session *ps, struct app_state *s
     frame_queue_reset(ps);
     ps->db_retry_pending = false;
     /* H-1 FIX: TOFU ile kurulan oturum doğrulanmamış sayılır — kuyruk
-     * sızıntısını önlemek için peer_verified=false bırakılır. İlk
-     * doğrulanmış SESSION_READY oturumunda peer_verified=true olacak. */
+     * sızıntısını önlemek için peer_verified=false bırakılır. Doğrulama
+     * başarılı olduğunda event_loop.c, SESSION_READY dispatch'inden önce
+     * peer_verified=true yapar (action_session_up stub'u bunu yapmaz). */
     ps->peer_verified = false;
     clock_gettime(CLOCK_MONOTONIC, &ps->last_active);
     /* B1: TOFU onayı beklerken gelen baytlar yeni bir frame'in parçası

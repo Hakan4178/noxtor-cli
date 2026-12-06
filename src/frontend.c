@@ -11,7 +11,8 @@
  *
  * Sözleşme: event senkron + kopyasız; backend emit'ten sonra ev
  * pointer'larını kullanamaz; frontend_emit'e geri çağrılmaz; text
- * sahiplenilmez — scrub sahibi caller (burası).
+ * sahiplenilmez — ANSI/bidi sanitizasyonu ve geçici kopya scrub'ı
+ * render backend'inin sorumluluğundadır.
  */
 
 #include "frontend.h"
@@ -136,7 +137,8 @@ void ui_strip_input(char *str) {
   strip_ansi_impl(str, true);
 }
 
-/* fe_event doldur — text sahiplenilmez, scrub emit dönüşünde (caller) */
+/* fe_event doldur — text sahiplenilmez; sanitizasyon ve scrub render
+ * backend'inde (fe_ansi.c / fe_tui.c) yapılır. */
 static void fe_fill_event(struct fe_event *ev, enum fe_event_type type,
                           struct app_state *state,
                           const char *text, size_t len)

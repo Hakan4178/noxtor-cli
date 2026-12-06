@@ -109,7 +109,8 @@ static size_t calc_prompt_display_len(struct app_state *state)
     /* [id] > = 1 + id_len + 1 + 3 */
     size_t base = 1 + id_len + 1 + 3;
 
-    /* Dosya transferi progress: " ⬆XX%" veya " ⬇XX%" = 7 byte display */
+    /* Dosya transferi progress göstergesi: display genişliği 5 karakter
+     * (100% için 6); 7 yalnızca UTF-8 bayt sayısıdır. */
     if (ps && ((ps->tx_file.active && ps->tx_file.total_size > 0) ||
         (ps->rx_file.active && ps->rx_file.expected_size > 0)))
         base += 7;
@@ -160,7 +161,8 @@ void clear_prompt_area_lines(int lines)
 }
 
 /* G-2: Linenoise satır sahipliği — refcount suspend/resume.
- * YALNIZCA event_loop.c top-level handler'larından çağrılır. */
+ * Suspend/resume event_loop handler'larından, force_resume ise
+ * ln_edit_deinit'ten (stdin_handler.c) çağrılır. */
 void ui_line_suspend(struct app_state *state) {
     if (!state->ln_active) return;
     if (state->ln_suspend_depth++ == 0) {
@@ -311,8 +313,9 @@ static void ui_print_prompt(struct app_state *state)
     fflush(stderr);
 }
 
-/* Mesaj çıkışı — [HH:MM:SS] label tek satır; uzun mesaj wrap
- * ([F8] dinamik satır hesabı — peer mesajı gelirken input bozulmaz) */
+/* Mesaj çıkışı — [HH:MM:SS] label tek satır; uzun mesaj sarılmaz,
+ * yazdırmadan önce yalnızca mevcut input satırları temizlenip prompt
+ * yeniden çizilir ([F8] dinamik satır hesabı — input bozulmaz). */
 
 /* Timestamp bas — tm event'ten gelir (commit 4: tek clock frontend.c'de) */
 static void print_timestamp_short(const struct tm *tm)
@@ -525,7 +528,7 @@ static void fe_ansi_emit(void *ctx, const struct fe_event *ev)
                         ev->total, ev->is_upload, theme->clr_progress);
         break;
     default:
-        break;   /* bilinmeli tip → sessiz (strict koruma socket fazında) */
+        break;   /* bilinmeyen fe_event tipi → sessiz yok sayılır */
     }
 }
 

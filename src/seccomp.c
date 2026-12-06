@@ -5,8 +5,9 @@
  *
  * Aşama 1 (constructor, main öncesi — main.c seccomp_stage1_early):
  *   init + tor_spawn penceresini korur.
- *   process_vm_readv, ptrace, io_uring, userfaultfd, perf_event_open
+ *   process_vm_readv, io_uring, userfaultfd, perf_event_open
  *   Bu kurallar kalıcıdır — stage 2 ile kaldırılamaz (seccomp-bpf additive).
+ *   ptrace kuralı yalnızca NDEBUG release derlemelerinde eklenir.
  *
  * Aşama 2 (tor_spawn + TUI init sonrası; auth/bootstrap/listener/HS öncesi):
  *   fork, execve, mount, reboot vs. — tor_spawn() son fork/exec.
@@ -27,9 +28,9 @@
  *   Ayrıca clone tamamen yasak (tek thread), symlink, link, chmod, chown.
  *   Tüm iletişim AF_UNIX üzerinden (Tor control, SOCKS, peer).
  *
- * Kapsam notu: kurallar socket() YARATMAYI engeller; önceden açılmış
- * fd'lerin kullanımı (read/write/connect) ayrıca kısıtlanmaz. Tam liste
- * için blacklist[] + stage bloklarına bak. NO_SECCOMP=1 politikayı
+ * Kapsam notu: kurallar socket() YARATMAYI engeller; önceden açılmış fd'lerle
+ * read/write/connect serbesttir, ancak sendmsg/recvmsg/sendmmsg/recvmmsg
+ * gibi bazı vektör syscall'leri stage 3'te yasaktır. NO_SECCOMP=1 politikayı
  * derlemeden çıkarır (koruma yok).
  *
  * Not: Aşama 2'deki AF_INET/AF_INET6/AF_NETLINK/AF_PACKET aile
@@ -74,9 +75,20 @@
 #define KILL(ctx, name) \
   seccomp_rule_add(ctx, SCMP_ACT_KILL_PROCESS, SCMP_SYS(name), 0)
 
+/* ── int argüman karşılaştırması ────────────────────────────────
+ * Çekirdek, int argümanların yalnızca alt 32 bitini kullanır; seccomp
+ * ise tam 64-bit register'ı görür (seccomp(2), man-pages 6.19).
+ * Düz SCMP_CMP_EQ üst 32 biti de karşılaştırdığı için
+ * socket(0x1_0000_0002, ...) gibi bir çağrı AF_INET kuralını atlar.
+ * MASKED_EQ ile yalnız alt 32 bit karşılaştırılır; üst mask 0 olduğu
+ * için libseccomp üst-yarı düğümünü atlar. */
+#define ARG_INT_EQ(n, v) \
+  SCMP_CMP((n), SCMP_CMP_MASKED_EQ, 0xFFFFFFFFULL, \
+           (uint64_t)(uint32_t)(v))
+
 static int add_socket_domain_rule(scmp_filter_ctx ctx, uint64_t domain, const char *name) {
   int rc = seccomp_rule_add(ctx, SCMP_ACT_KILL_PROCESS, SCMP_SYS(socket), 1,
-                            SCMP_A0(SCMP_CMP_EQ, domain));
+                            ARG_INT_EQ(0, domain));
   if (rc == 0 || rc == -EDOM)
     return rc == 0 ? 0 : 1;
 
@@ -219,7 +231,9 @@ static const struct {
   { .num = SCMP_SYS(nfsservctl),        .name = "nfsservctl",        .stage = 2 },
   { .num = SCMP_SYS(quotactl),          .name = "quotactl",          .stage = 2 },
 
-  /* ═══ Stage 3 — Event loop başı: Sıfır ağ sızıntısı garantisi ═══ */
+  /* ═══ Stage 3 — Event loop başı: AF_UNIX dışı socket engellenir ═══
+   * Yeni socket domain'i AF_UNIX ile sınırlı; açık fd'lerle read/write
+   * serbesttir. Android/NO_SECCOMP build'inde bu filtre yüklenmez. */
 
   /* Filesystem manipulation — init'ten sonra değişiklik gerekmez */
   { .num = SCMP_SYS(symlink),           .name = "symlink",           .stage = 3 },
@@ -281,7 +295,8 @@ static const struct {
    * yaratır (man7 shmop(2): "Allow the contents of the segment to be
    * executed"; Linux ≥2.6.9). Kullanım yok (grep) → tüm aile stage 2'den
    * kapalı; böylece W^X iddiası bootstrap penceresini de kapsar.
-   * (shmdt engellenmedi — yalnız ayırır, exec-gain değildir.) */
+   * (shmdt engellenmedi — mevcut eşlemeyi kaldırır, yeni executable bellek
+   * yaratmadığı için kural dışı bırakılmıştır.) */
   { .num = SCMP_SYS(shmget),            .name = "shmget",            .stage = 2 },
   { .num = SCMP_SYS(shmat),             .name = "shmat",             .stage = 2 },
   { .num = SCMP_SYS(shmctl),            .name = "shmctl",            .stage = 2 },
@@ -373,7 +388,7 @@ nox_err_t seccomp_policy_load(int stage) {
     }
   }
 
-  /* ── clone/clone3 Argument Filtering (sadece stage 2) ────────────
+  /* ── clone/clone3 Argument Filtering (stage >= 2, stage 3 dâhil) ──
    * pthread_create clone(flags=CLONE_VM|CLONE_THREAD|...) çağırır.
    * CLONE_THREAD bit'i set ise → izin ver (pthread_create çalışsın).
    * CLONE_THREAD bit'i set değilse → KILL (fork, vfork engellenir).
@@ -418,8 +433,7 @@ nox_err_t seccomp_policy_load(int stage) {
 #ifdef ARCH_SHSTK_DISABLE
     int rc_prctl_ss = seccomp_rule_add(ctx, SCMP_ACT_KILL_PROCESS,
                                        SCMP_SYS(arch_prctl), 1,
-                                       SCMP_A0(SCMP_CMP_EQ,
-                                               (uint64_t)ARCH_SHSTK_DISABLE));
+                                       ARG_INT_EQ(0, ARCH_SHSTK_DISABLE));
     if (rc_prctl_ss != 0 && rc_prctl_ss != -EDOM) {
       NOX_ERROR(LOG_MOD_MAIN, "seccomp: arch_prctl(DISABLE) kuralı eklenemedi");
       seccomp_release(ctx);
@@ -431,8 +445,7 @@ nox_err_t seccomp_policy_load(int stage) {
 #ifdef ARCH_SHSTK_UNLOCK
     int rc_prctl_ul = seccomp_rule_add(ctx, SCMP_ACT_KILL_PROCESS,
                                        SCMP_SYS(arch_prctl), 1,
-                                       SCMP_A0(SCMP_CMP_EQ,
-                                               (uint64_t)ARCH_SHSTK_UNLOCK));
+                                       ARG_INT_EQ(0, ARCH_SHSTK_UNLOCK));
     if (rc_prctl_ul != 0 && rc_prctl_ul != -EDOM) {
       NOX_ERROR(LOG_MOD_MAIN, "seccomp: arch_prctl(UNLOCK) kuralı eklenemedi");
       seccomp_release(ctx);
@@ -465,7 +478,7 @@ nox_err_t seccomp_policy_load(int stage) {
       };
       for (size_t i = 0; i < sizeof(blocked)/sizeof(blocked[0]); i++) {
         int rc = seccomp_rule_add(ctx, SCMP_ACT_KILL_PROCESS, SCMP_SYS(prctl), 1,
-                                  SCMP_A0(SCMP_CMP_EQ, (uint64_t)blocked[i].op));
+                                  ARG_INT_EQ(0, blocked[i].op));
         if (rc != 0 && rc != -EDOM) {
           NOX_ERROR(LOG_MOD_MAIN, "seccomp: %s kuralı eklenemedi", blocked[i].name);
           seccomp_release(ctx);

@@ -40,8 +40,9 @@
 
 #ifdef DEBUG
 /* Debug-only: SOCKS5 CONNECT yanıtı için ayrı timeout.
- * Tor'un varsayılan SocksTimeout'u 120 sn; onion circuit'i genel 10 sn
- * read timeout'undan uzun sürebilir. Üretim davranışı değişmez. */
+ * Tor'un varsayılan SocksTimeout'u 120 sn; onion circuit'i genel 100 sn
+ * (NOX_READ_TIMEOUT_MS) read timeout'undan uzun sürebilir.
+ * Üretim davranışı değişmez. */
 static int socks5_response_timeout_ms(void) {
   const char *env = getenv("NOX_SOCKS_TIMEOUT_MS");
   if (env && *env) {
@@ -117,10 +118,10 @@ nox_hardbool_t validate_onion_address(const char *addr) {
 nox_err_t write_full_timeout(int fd, const void *buf, size_t len,
                              int timeout_ms) {
   assert(buf != NULL || len == 0);
-  /* B5 FIX: Toplam monotonic deadline — write buffer dolarsa blocking
-   * fd'de write sonsuz bloklayabilir; POLLOUT beklenerek yalnız yazılabilir
-   * durumda write çağrılır. Toplam süre timeout_ms ile sınırlı
-   * (read_full ile aynı tek tip desen). MAX_RETRIES sayacı gereksizleşir. */
+  /* B5 FIX: Toplam monotonic deadline — önce write dener, yalnızca
+   * EAGAIN/EWOULDBLOCK durumunda kalan süre kadar POLLOUT bekler.
+   * Blocking fd'de EAGAIN oluşmadığından deadline devreye girmez.
+   * (read_full_timeout'taki poll-öncelikli desen buraya uygulanmaz.) */
   struct timespec deadline;
   clock_gettime(CLOCK_MONOTONIC, &deadline);
   deadline.tv_sec += timeout_ms / 1000;
@@ -513,12 +514,12 @@ static bool is_our_stale_entry(const char *full_path, long pid) {
         fclose(f);
       }
     }
-    /* /proc okunamazsa da silme (process hâlâ canlı olabilir) */
+    /* /proc okunamazsa süreç canlı sayılır ve dizin silinmez */
     if (kill((pid_t)pid, 0) == 0)
       return false;
   } else if (kerr != ESRCH) {
     /* C5 FIX: ESRCH değilse (EPERM ve diğerleri) emin değiliz —
-     * canlı say, silme. Kırılgan `errno != ESRCH` bölmesi yerine
+     * canlı say, dizini silme. Kırılgan `errno != ESRCH` bölmesi yerine
      * açık dal: yalnız ESRCH "kesin ölü" anlamına gelir. */
     return false;
   }
@@ -913,8 +914,8 @@ nox_err_t generate_torrc(struct app_state *state) {
 /* ================================================================
  * TOR SPAWN — fork + execv (tam yol, PATH araması yok)
  *
- * Auto portlar: ControlPort auto + SocksPort auto
- * Kontrol portu ControlPortWriteToFile'dan okunur.
+ * Tor, tor_data içindeki socks.sock ve control.sock Unix soketleriyle
+ * yapılandırılır; TCP kontrol portu veya ControlPortWriteToFile kullanılmaz.
  * ================================================================ */
 
 /* 3. uzman önerisi (08-07): ortak terminasyon helper'ı —
@@ -968,8 +969,8 @@ static void tor_child_cleanup(pid_t pid) {
 /* ── Bulgu 2.1: control soketi peer doğrulaması ─────────────────────
  * SO_PEERCRED, bağlantının karşı ucunun kimliğini çekirdekten okur.
  * Unix soketlerde peer kimliği connect() anında sabitlenir ve bağlantı
- * boyunca değişmez; bu yüzden TEK doğrulama, "cookie/özel anahtar
- * göndermeden önce doğrula" şartını tam karşılar.
+ * boyunca değişmez; probe ve asıl control soketinde, cookie/ADD_ONION
+ * gönderilmeden önce uygulanır.
  *
  * Neden gerekli: "connect() başarılı" yalnız adreste bağlantı kabul
  * eden bir soket bulunduğunu kanıtlar — dinleyenin GERÇEKTEN spawn
@@ -980,8 +981,8 @@ static void tor_child_cleanup(pid_t pid) {
  *
  * Tor child'ı daemonize etmeden doğrudan exec edilir (torrc'de
  * RunAsDaemon/User yok) → dinleyici soket tor_pid sürecine aittir.
- * Semantik doğrulama: /tmp/opencode/peercred_probe.c (peer = dinleyen
- * sürecin pid'i). Regresyon: tests/test_tor_peer.c. */
+ * Semantik doğrulama: SO_PEERCRED ile peer PID, spawn edilen Tor PID'iyle
+ * karşılaştırılır. Regresyon: tests/test_tor_peer.c. */
 nox_err_t tor_verify_peer(int fd, pid_t expected_pid) {
   struct ucred cred;
   socklen_t len = sizeof(cred);

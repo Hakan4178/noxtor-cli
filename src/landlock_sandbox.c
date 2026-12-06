@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * landlock_sandbox.c — Landlock LSM dosya erişim kısıtlaması
  *
- * open/openat/creat'i sadece downloads dizinine kısıtlar.
- * seccomp'un yapamadığı path-based filtering'i yapar.
+ * Erişimi downloads (RW), config (RO), tor_data (silme) ve socks.sock
+ * (RESOLVE_UNIX istisnası) ile sınırlar. seccomp'un yapamadığı path-based
+ * filtering'i yapar.
  *
  * Kernel 5.13+ gerektirir (Landlock ABI v1+; yeni haklar ABI'ye göre
  * koşullu eklenir, tablo için landlock_sandbox_init'e bak).
@@ -103,24 +104,30 @@ nox_hardbool_t landlock_is_active(void) {
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* ── Landlock syscall wrapper'ları ── */
+/* ── Landlock syscall wrapper'ları ──
+ * syscall() variadic parametreleri long olarak geçer; 32-bit değerlerin
+ * (enum, __u32, int) açıkça (long)'a cast edilmesi 64-bit ABI'lerde
+ * üst-bit gürültüsünü önler. Çekirdek bu argümanları zaten int/__u32
+ * olarak keser (security/landlock/syscalls.c). */
 static inline int sys_landlock_create_ruleset(
     const struct landlock_ruleset_attr *attr, size_t size, __u32 flags)
 {
-    return (int)syscall(__NR_landlock_create_ruleset, attr, size, flags);
+    return (int)syscall(__NR_landlock_create_ruleset, attr, (long)size,
+                        (long)flags);
 }
 
 static inline int sys_landlock_add_rule(
     int ruleset_fd, enum landlock_rule_type rule_type,
     const void *rule_attr, __u32 flags)
 {
-    return (int)syscall(__NR_landlock_add_rule, ruleset_fd, rule_type,
-                        rule_attr, flags);
+    return (int)syscall(__NR_landlock_add_rule, (long)ruleset_fd,
+                        (long)rule_type, rule_attr, (long)flags);
 }
 
 static inline int sys_landlock_restrict_self(int ruleset_fd, __u32 flags)
 {
-    return (int)syscall(__NR_landlock_restrict_self, ruleset_fd, flags);
+    return (int)syscall(__NR_landlock_restrict_self, (long)ruleset_fd,
+                        (long)flags);
 }
 
 /* ── Landlock ABI versiyonunu kontrol et ── */
@@ -166,8 +173,9 @@ int landlock_open_unix_socket_fd(const char *path) {
 /* ================================================================
  * landlock_sandbox_init
  *
- * @config_dir_fd:    config dizinin fd'si (O_DIRECTORY|O_NOFOLLOW) — RO
- * @downloads_dir_fd: downloads dizinin fd'si (O_DIRECTORY|O_NOFOLLOW) — RW
+ * @config_dir_fd:    config dizinin fd'si — RO (yalnız geçerlilik kontrolü)
+ * @downloads_dir_fd: downloads dizinin fd'si — RW (yalnız geçerlilik kontrolü;
+ *                    tip/sahiplik doğrulaması tor_data ve socks fd'lerinde yapılır)
  * @tor_data_fd:      tor_data_<pid> dizinin fd'si — dar silme kuralı
  * @socks_fd:         socks.sock için O_PATH fd (ABI >= 9'da zorunlu)
  *
@@ -176,7 +184,7 @@ int landlock_open_unix_socket_fd(const char *path) {
  * verilir; ABI >= 9'da yalnız socks_fd inode'una RESOLVE_UNIX istisnası
  * tanınır.
  *
- * Returns: NOX_OK veya NOX_ERR_CONFIG
+ * Returns: NOX_OK, NOX_ERR_CONFIG veya NOX_ERR_LANDLOCK_UNSUPPORTED
  * ================================================================ */
 static nox_hardbool_t s_landlock_active = 0;
 
@@ -280,14 +288,18 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
 #ifdef LANDLOCK_ACCESS_FS_IOCTL_DEV
     if (abi >= 5) handled |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
 #endif
+#ifdef LANDLOCK_ACCESS_FS_RESOLVE_UNIX
     if (abi >= 9) handled |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
+#endif
 
     struct landlock_ruleset_attr ruleset_attr = {
         .handled_access_fs = handled,
     };
 
-    /* ABI v6+: domain-dışı abstract unix soketlere connect'i kapat.
-     * Tüm soketlerimiz path-based (sun_path[0]=='/' */
+    /* ABI v6+ ve LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET derleme zamanında
+     * mevcutsa: domain-dışı abstract unix soketlere connect'i kapat.
+     * Makro eski header'da yoksa bu koruma devre dışı kalır.
+     * Tüm soketlerimiz path-based (sun_path[0]=='/') */
 #ifdef LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
     if (abi >= 6)
         ruleset_attr.scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
@@ -412,6 +424,7 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
      * edildiği için socks.sock domain dışındadır; yalnız o inode'a
      * dosya düzeyinde istisna tanınır. control.sock/listen.sock için
      * kural YOK — onlar kapalı kalmalı. */
+#ifdef LANDLOCK_ACCESS_FS_RESOLVE_UNIX
     if (abi >= 9) {
         __u64 socks_allowed =
             nox_ll_compute_rule_rights(LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
@@ -442,6 +455,7 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
                  "landlock: ABI v%d < 9 — pathname Unix connect kısıtlanmıyor "
                  "(F1 açık)", abi);
     }
+#endif /* LANDLOCK_ACCESS_FS_RESOLVE_UNIX */
 
     /* ── no_new_privs ayarla ──
      * Landlock'un çalışması için gerekli. */

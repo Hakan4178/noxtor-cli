@@ -335,6 +335,32 @@ static void test_x32_execve(void) {
   _exit(1);
 }
 
+/* ── int argüman üst-bit bypass regresyonları (ARG_INT_EQ) ──
+ * Çekirdek int argümanı 32 bite keser; seccomp ise tam 64-bit register'ı
+ * görür. Düz SCMP_CMP_EQ üst yarıyı da karşılaştırdığı için bu çağrılar
+ * kuraldan kaçıp çekirdekte istenen işi yapardı.-libc wrapper'ı int
+ * parametreyi kestiği için ham syscall() kullanılır. */
+static void test_socket_inet_hi32_bypass(void) {
+  if (apply_stage2() < 0) _exit(2);
+  long r = syscall(SYS_socket, 0x100000002ULL, SOCK_STREAM, 0);
+  if (r >= 0) close((int)r);
+  _exit(1);
+}
+
+static void test_prctl_dumpable_hi32_bypass(void) {
+  if (apply_stage2() < 0) _exit(2);
+  syscall(SYS_prctl, 0x100000000ULL | PR_SET_DUMPABLE, 1UL, 0, 0, 0);
+  _exit(1);
+}
+
+#ifdef ARCH_SHSTK_DISABLE
+static void test_arch_prctl_disable_hi32_bypass(void) {
+  if (apply_stage2() < 0) _exit(2);
+  syscall(SYS_arch_prctl, 0x100000000ULL | ARCH_SHSTK_DISABLE, 0UL);
+  _exit(1);
+}
+#endif
+
 static void test_socket_unix_allow(void) {
   if (apply_stage2() < 0) _exit(2);
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -471,6 +497,13 @@ int main(void) {
   total++; passed += nox_test_seccomp_run("x32_gp",      "x32 getpid (0x40000027)       ", test_x32_getpid,              1);
   total++; passed += nox_test_seccomp_run("x32_sock",    "x32 socket(AF_INET)           ", test_x32_socket_inet,         1);
   total++; passed += nox_test_seccomp_run("x32_exec",    "x32 execve (0x40000208)       ", test_x32_execve,              1);
+
+  /* int argüman üst-bit bypass (ARG_INT_EQ regresyonu) */
+  total++; passed += nox_test_seccomp_run("hi32_sock",   "socket(0x1_0000_0002) bypass  ", test_socket_inet_hi32_bypass,    1);
+  total++; passed += nox_test_seccomp_run("hi32_prctl",  "prctl(0x1_0000_0004) bypass   ", test_prctl_dumpable_hi32_bypass, 1);
+#ifdef ARCH_SHSTK_DISABLE
+  total++; passed += nox_test_seccomp_run("hi32_shstk",  "arch_prctl(0x1_0000_5002)     ", test_arch_prctl_disable_hi32_bypass, 1);
+#endif
 
   /* Serbest olması gerekenler */
   total++; passed += nox_test_seccomp_run("clone_thr",  "clone(CLONE_THREAD)           ", test_clone_thread,            0);

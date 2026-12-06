@@ -115,7 +115,8 @@ cet_ss_state cet_ss_lock_and_verify(void)
     return CET_SS_UNSUPPORTED;
 
   /* 2) Aktiflik = tek girdi (ARCH_SHSTK_STATUS). API yoksa (ENOTSUPP /
-   *    EINVAL / ENOSYS) destek yok sayılır → WARN + devam. */
+   *    EINVAL / ENOSYS) uyarı verilmeden CET_SS_UNSUPPORTED döner,
+   *    self-test atlanır. */
   if (syscall(SYS_arch_prctl, ARCH_SHSTK_STATUS, &st) != 0)
     return CET_SS_UNSUPPORTED;
   active = (st & ARCH_SHSTK_SHSTK) != 0;

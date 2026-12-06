@@ -152,16 +152,16 @@ bool frame_trickle_expired(const struct timespec *frame_start,
 /* ================================================================
  * H-1/H-2: HANDSHAKE CLAIM PAYLOAD v1 — [ver | onion | sig]
  *
- * Her iki rol de msg2/msg3 payload'ına kendi claim'ini koyar:
- * responder msg2'de (initiator bunu okuyup verify eder),
- * initiator msg3'te (responder bunu okuyup verify eder).
+ * Her iki rol de kendi claim'ini XX el sıkışmasına koyar:
+ * responder msg1'de (initiator bunu okuyup verify eder),
+ * initiator msg2'de (responder bunu okuyup verify eder).
  *
  * sig = Ed25519_Sign(onion_seed, "noxtor-bind-v1" || onion || my_static_pub)
  * Verify eden taraf pubkey'i onion ADRESİNDEN çıkarır — self-asserted
  * claim kriptografik olarak onion kimliğine bağlanır (H-1) ve adres
  * checksum'ı zorunlu olur (H-2).
  *
- * Kapasite: 127B payload msg2'yi 223B'ye, msg3'ü 191B'ye çıkarır —
+ * Kapasite: 127B payload msg1'i 223B'ye, msg2'yi 191B'ye çıkarır —
  * NOISE_MAX_HANDSHAKE_LEN (256) içine derleme zamanında sığmalı.
  * ================================================================ */
 NOX_STATIC_ASSERT(32 + 48 + NOX_HS_PAYLOAD_V1_LEN + NOX_MAC_LEN <=
@@ -408,10 +408,10 @@ void process_peer_frames(struct peer_session *ps, struct app_state *state,
       sodium_memzero(peer_onion, sizeof(peer_onion));
       bool claim_verified = false;
 
-      /* Adım 13: initiator msg2'deki responder claim'ini KENDİ msg3'ünü
-       * yazmadan önce doğrular. Aksi halde aktif MITM, msg3'ü (initiator
+      /* Adım 13: initiator msg1'deki responder claim'ini KENDİ msg2'sini
+       * yazmadan önce doğrular. Aksi halde aktif MITM, msg2'yi (initiator
        * onion + static key claim'i) alıp sonra reddedilse bile kimlik
-       * sızdırırdı. Responder msg3'ü aşağıdaki ortak yolda doğrular. */
+       * sızdırırdı. Responder msg2'yi aşağıdaki ortak yolda doğrular. */
       if (ps->hs->initiator && ps->hs->msg_index == 2) {
         nox_err_t claim_err =
             verify_peer_claim(ps, state, pl, pl_len, peer_onion);
@@ -743,8 +743,8 @@ void process_peer_frames(struct peer_session *ps, struct app_state *state,
          * H-1 FIX: kuyruk sızıntısı — eğer session TOFU ile kurulduysa
          * (peer_verified==false) ve özellikle zero_key placeholder ise,
          * kuyruktaki mesajlar doğrulanmamış anahtara gidecek. Bu durumda
-         * otomatik flush YAPILMAZ — kullanıcıya uyarı basılır ve bir sonraki
-         * doğrulanmış SESSION_READY bağlantısında flush edilir. */
+         * otomatik flush YAPILMAZ, bayrak işaretlenir; kuyruk yalnızca
+         * peer_verified=true olan bir oturumda ilk TEXT frame'iyle gönderilir. */
         if (!ps->queue_flushed && !state->ghost_mode) {
           if (!ps->peer_verified) {
             if (ps->tofu_was_zero_key) {
@@ -946,7 +946,8 @@ void event_loop(struct app_state *state) {
    * Landlock ÖNCE yüklenmeli (seccomp'tan önce).
    * Sadece downloads dizini okunabilir/yazılabilir; ABI >= 9'da
    * pathname Unix connect'ler de kısıtlanır (F1).
-   * Kernel 5.13+ gerektirir, desteklemiyorsa hata döner.
+   * Kernel 5.13+ gerektirir; desteklenmiyorsa yalnızca
+   * --allow-unsandboxed-fs ile açıkça onaylanırsa devam edilir.
    * no_new_privs ayarlanır — seccomp yüklemesi bundan etkilenmez.
    *
    * Android/arm64 build'inde (NOX_PLATFORM_ANDROID → NOX_NO_LANDLOCK)
@@ -961,7 +962,8 @@ void event_loop(struct app_state *state) {
   }
 #endif
 
-  /* ── Stage 3: Sıfır ağ sızıntısı garantisi ────────────────────
+  /* ── Stage 3: yeni socket domain'i AF_UNIX ile sınırlı ────────
+   * Android/NO_SECCOMP build'inde bu filtre yüklenmez.
    * Tüm mevcut bağlantılar AF_UNIX (Tor control, SOCKS, peer).
    * Event loop tek thread — clone tamamen yasak.
    * TCP/UDP/NETLINK socket oluşturulamaz.

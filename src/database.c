@@ -233,10 +233,9 @@ nox_err_t db_init(const char *config_dir, int config_dir_fd,
 
   /*
    * Seçenek A — fd ile ön-doğrulama (dizin pinleme):
-   * config_dir dizini fd üzerinden pinlenerek dizin değiştirme/hijack
-   * saldırıları engellenir; database dosyasının SQLite tarafından yeniden
-   * path üzerinden açılması nedeniyle dosya-inode seviyesinde kalan TOCTOU
-   * riski ileride ele alınacaktır.
+   * config_dir dizini fd üzerinden ön-doğrulanır; bu dizin hijack riskini
+   * azaltır. SQLite db_path'i string ile yeniden açtığı için dosya-inode
+   * seviyesinde TOCTOU ve path tabanlı chmod riski devam eder.
    * config_dir_fd >=0 ise contacts.db openat ile bir kez açılıp sahiplik/
    * izin doğrulanır, sonra kapatılıp SQLite path ile açar. fd<0 ise (test)
    * doğrulama atlanır.
@@ -959,17 +958,17 @@ nox_err_t db_get_history(const char *peer_onion, int limit,
 /**
  * db_list_contacts_with_summary — Tüm contact'ları son mesaj özetiyle listeler.
  *
- * @visitor: Callback fonksiyonu. Her contact için çağrılır:
- *           (name, onion_hash, last_msg_preview, last_msg_time, is_outgoing, ctx).
- *           NOX_OK döndürmeye devam et, hata durumunda döngüyü durdurur.
+ * @visitor: void callback. Her contact için çağrılır:
+ *           (onion, name, noise_key, last_msg_text, is_outgoing, timestamp, ctx).
+ *           Dönüş değeri kontrol edilmez; döngüyü durdurmaz.
  * @ctx:     visitor'a geçirilen özel veri (ör. UI state, array).
  *
  * Akış:
  *   1. contacts tablosunu tara (nonce, encrypted_payload, onion_hash).
  *   2. Her contact için messages tablosundan son mesajı çek (timestamp DESC LIMIT 1).
- *   3. last_msg_preview: Şifreli payload'un ilk 40 byte'ı (ham hex olarak).
- *      Bu sadece önizleme — gerçek mesaj deşifre edilmez.
- *   4. Visitor'ı çağır, eğer NOX_OK dönmezse döngüyü durdur.
+ *   3. Son mesaj decrypt_payload() ile çözülüp düz metin olarak visitor'a
+ *      aktarılır (last_msg_text); başarısızsa NULL geçilir.
+ *   4. Visitor'ı çağır (void — dönüş değerlendirilmez).
  *
  * Mutex: DB_LOCK() / DB_UNLOCK() ile korunur. Visitor callback'i kilit
  * altında çalışır — visitor içinde DB operasyonu yapmamalı (deadlock riski).
@@ -1015,7 +1014,7 @@ nox_err_t db_list_contacts_with_summary(db_contact_summary_visitor_fn visitor, v
       continue;
     }
 
-    /* Contact payload'ı deşifre et (XChaCha20-Poly1305) */
+    /* Contact payload'ı deşifre et (crypto_secretbox = XSalsa20-Poly1305) */
     struct contact_payload cp;
     sodium_memzero(&cp, sizeof(cp));
     size_t plain_len_out = 0;

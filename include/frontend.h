@@ -116,8 +116,9 @@ struct fe_event {
     enum fe_event_type type;
 
     /* sanitize edilmiş UTF-8, NUL-terminated; senkron, sahiplenilmez.
-     * Faz 1'de yalnızca escape/C0 strip (backend'de); Faz 1b'de UTF-8
-     * doğrulama + ortak katman öncesi strip. */
+     * ESC/C0/C1/bidi temizliği ve geçici kopya scrub'ı render backend'inin
+     * sorumluluğudur; UTF-8 doğrulaması yapılmaz, aldatıcı codepoint'ler
+     * düşürülür. */
     const char *text;
     size_t      len;
 
