@@ -142,7 +142,7 @@ WARN_BASE := \
     -Wduplicated-cond \
     -Wlogical-op \
     -Wjump-misses-init \
-    -Wstack-usage=24480 \
+    -Wstack-usage=11000 \
     -Wvla \
     -Wformat-overflow=2 \
     -Wstrict-overflow=5 \
@@ -292,7 +292,7 @@ release:
 	$(MAKE) clean
 	$(MAKE) _release_build TUI=$(TUI) PLATFORM=$(PLATFORM)
 	strip --strip-debug $(TARGET)
-	@if objdump -T $(TARGET) 2>/dev/null | grep -q "__sanitizer"; then echo "[!] HATA: release binary sanitizer sembolü içeriyor"; exit 1; fi
+	@if objdump -t $(TARGET) 2>/dev/null | grep -q "__sanitizer"; then echo "[!] HATA: release binary sanitizer sembolü içeriyor"; exit 1; fi
 	@echo "[*] Binary: $(TARGET)"
 	@echo "[*] Boyut: $$(du -sh $(TARGET) | cut -f1)"
 

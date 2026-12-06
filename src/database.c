@@ -695,8 +695,8 @@ nox_err_t db_process_queue(const char *recipient_onion,
   rc = sqlite3_bind_blob(stmt, 1, hash, sizeof(hash), SQLITE_TRANSIENT);
   if (rc != SQLITE_OK) { sqlite3_finalize(stmt); sodium_memzero(hash, sizeof(hash)); DB_UNLOCK(); return NOX_ERR_DB; }
 
-  /* Mesajları basit diziye çek — 256 mesaj limiti (1MB kuyruk) */
-  #define QUEUE_BATCH_LIMIT 256
+  /* Mesajları basit diziye çek — 96 mesaj limiti (0,4MB kuyruk) */
+  #define QUEUE_BATCH_LIMIT 96
   struct {
     int64_t id;
     uint8_t nonce[NOX_NONCE_LEN];
