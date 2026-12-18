@@ -171,7 +171,7 @@ extern "C" {
 #define TB_KEY_BACKSPACE2       0x7f
 #define TB_KEY_CTRL_8           0x7f // clash with 'BACKSPACE2'
 
-#define tb_key_i(i)             0xffff - (i)
+#define tb_key_i(i)             ((uint16_t)(0xffff - (i)))
 /* Terminal-dependent key constants (`tb_event.key`) and terminfo caps */
 /* BEGIN codegen h */
 /* Produced by ./codegen.sh on Tue, 03 Sep 2024 04:17:47 +0000 */
@@ -2432,7 +2432,7 @@ int tb_present(void) {
                     w = tb_cluster_width(back->ech, back->nech);
                 else
 #endif
-                    w = tb_wcwidth((wchar_t)back->ch);
+                    w = tb_wcwidth(back->ch);
             }
             if (w < 1) w = 1; // wcwidth returns -1 for invalid codepoints
 
@@ -2463,11 +2463,12 @@ int tb_present(void) {
                     // and properly re-render.
                     for (i = 1; i < w; i++) {
                         struct tb_cell *front_wide;
-                        uint32_t invalid = -1;
+                        uint32_t invalid = UINT32_MAX;
                         if_err_return(rv,
                             cellbuf_get(&global.front, x + i, y, &front_wide));
                         if_err_return(rv,
-                            cell_set(front_wide, &invalid, 1, -1, -1));
+                            cell_set(front_wide, &invalid, 1,
+                                (uintattr_t)-1, (uintattr_t)-1));
                     }
                 }
             }
@@ -2605,6 +2606,8 @@ int tb_set_output_mode(int mode) {
             global.last_bg = ~global.bg;
             global.output_mode = mode;
             return TB_OK;
+        default:
+            break;
     }
     return TB_ERR;
 }
@@ -2681,7 +2684,7 @@ int tb_print_ex(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
             }
             x_prev = x;
             x += w;
-            if (out_w) *out_w += w;
+            if (out_w) *out_w += (size_t)w;
         }
     }
 
@@ -2733,6 +2736,8 @@ int tb_set_func(int fn_type, int (*fn)(struct tb_event *, size_t *)) {
         case TB_FUNC_EXTRACT_POST:
             global.fn_extract_esc_post = fn;
             return TB_OK;
+        default:
+            break;
     }
     return TB_ERR;
 }

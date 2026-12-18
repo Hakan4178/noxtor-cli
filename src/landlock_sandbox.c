@@ -7,13 +7,16 @@
  *
  * Kernel 5.13+ gerektirir (Landlock ABI v1+; yeni haklar ABI'ye göre
  * koşullu eklenir, tablo için landlock_sandbox_init'e bak).
- * ABI 9+ ile pathname Unix soketlerine connect de kısıtlanır; yalnız
- * Tor'un socks.sock inode'una dosya düzeyinde istisna tanınır.
+ * ABI 4+ ile TCP bind/connect, ABI 10+ ile UDP bind/connect/send
+ * tümüyle reddedilir (net-port kuralı yok); parent TCP/UDP kullanmaz,
+ * Tor ayrı süreçtir. ABI 9+ ile pathname Unix soketlerine connect de
+ * kısıtlanır; yalnız Tor'un socks.sock inode'una dosya düzeyinde istisna
+ * tanınır.
  * Kernel desteklemiyorsa fail-closed: NOX_ERR_* döner, çağıran
  * (--allow-unsandboxed-fs yoksa) çıkmak zorundadır.
  *
  * Kullanım:
- *   int socks_fd = landlock_open_unix_socket_fd(socks_path);
+ *   int socks_fd = landlock_open_unix_socket_at(tor_data_fd, "socks.sock");
  *   landlock_sandbox_init(config_dir_fd, downloads_dir_fd, tor_data_fd, socks_fd);
  *   close(socks_fd);
  *   // Bu noktadan sonra sadece downloads_dir (RW) + config_dir (RO)
@@ -64,8 +67,9 @@ int landlock_abi_version(void) {
     return -1;
 }
 
-int landlock_open_unix_socket_fd(const char *path) {
-    (void)path;
+int landlock_open_unix_socket_at(int dirfd, const char *name) {
+    (void)dirfd;
+    (void)name;
     errno = ENOSYS;
     return -1;
 }
@@ -137,16 +141,34 @@ int landlock_abi_version(void) {
     return version;
 }
 
-/* ── Pathname Unix soketini O_PATH ile aç ve kimliğini doğrula ──
+/* ── Pathname Unix soketini dirfd'e göre O_PATH ile aç ve doğrula ──
  * Dizin veya normal dosya kabul edilmez: yanlış fd, Landlock kuralıyla
- * tüm alt ağaca/soks olmayan inode'a hak vermemeli. */
-int landlock_open_unix_socket_fd(const char *path) {
-    if (!path || path[0] == '\0') {
+ * tüm alt ağaca/soket olmayan inode'a hak vermemeli.
+ *
+ * openat + tek bileşen adı, ara path bileşenlerini (symlink/rename
+ * yarışı) devre dışı bırakır. O_NOFOLLOW yalnız son bileşeni korur;
+ * bu yüzden name '/' içeremez ve "." / ".." olamaz.
+ * st_nlink == 1, aynı UID'deki başka bir soketin hardlink ile
+ * içeri alınmasını engeller (Tor kimliği kanıtı değildir). */
+int landlock_open_unix_socket_at(int dirfd, const char *name) {
+    if (dirfd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!name || name[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+    if (strchr(name, '/') != NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
         errno = EINVAL;
         return -1;
     }
 
-    int fd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    int fd = openat(dirfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0)
         return -1;
 
@@ -167,6 +189,11 @@ int landlock_open_unix_socket_fd(const char *path) {
         errno = EACCES;
         return -1;
     }
+    if (st.st_nlink != 1) {
+        close(fd);
+        errno = EACCES;
+        return -1;
+    }
     return fd;
 }
 
@@ -181,8 +208,11 @@ int landlock_open_unix_socket_fd(const char *path) {
  *
  * fd = anchor, path'e asla geri dönülmez (TOCTOU kapalı).
  * Sadece downloads (RW) + config (RO) + tor_data (silme) altında erişim
- * verilir; ABI >= 9'da yalnız socks_fd inode'una RESOLVE_UNIX istisnası
- * tanınır.
+ * verilir; ABI >= 4'te TCP bind/connect, ABI >= 10'da UDP
+ * bind/connect/send default-deny'dir (net-port kuralı eklenmez);
+ * gelecekte parent'a TCP/UDP eklenirse LANDLOCK_RULE_NET_PORT istisnası
+ * gerekir. ABI >= 9'da ayrıca yalnız socks_fd inode'una RESOLVE_UNIX
+ * istisnası tanınır.
  *
  * Returns: NOX_OK, NOX_ERR_CONFIG veya NOX_ERR_LANDLOCK_UNSUPPORTED
  * ================================================================ */
@@ -278,6 +308,12 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
                       (unsigned)socks_st.st_uid, (unsigned)geteuid());
             return NOX_ERR_CONFIG;
         }
+        if (socks_st.st_nlink != 1) {
+            NOX_ERROR(LOG_MOD_MAIN,
+                      "landlock: socks soketi hardlink'li (nlink=%lu) — "
+                      "fail-closed", (unsigned long)socks_st.st_nlink);
+            return NOX_ERR_CONFIG;
+        }
     }
 
     /* ── Ruleset oluştur ── */
@@ -292,9 +328,37 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
     if (abi >= 9) handled |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
 #endif
 
+    /* ── Ağ katmanı (TCP ABI >= 4 / Linux 6.7+,
+     *                  UDP ABI >= 10 / Linux 7.2+) ──
+     * TCP bind+connect ve UDP bind+connect/send handled edilir ama HİÇ
+     * net-port kuralı eklenmez: handled olup kuralı olmayan hak
+     * default-deny'dir. Parent TCP/UDP kullanmaz (Tor ayrı süreç, IPC
+     * AF_UNIX); seccomp socket()'i zaten engelliyor, bu katman sandbox
+     * öncesi açılmış fd'lerin sonraki connect/bind/send çağrılarını da
+     * kapatır. Gelecekte parent'a TCP/UDP gerekirse LANDLOCK_RULE_NET_PORT
+     * ile port istisnası eklenmelidir. */
+    __u64 handled_net = 0;
+#if defined(LANDLOCK_ACCESS_NET_BIND_TCP) && \
+    defined(LANDLOCK_ACCESS_NET_CONNECT_TCP)
+    if (abi >= 4)
+        handled_net |= LANDLOCK_ACCESS_NET_BIND_TCP |
+                       LANDLOCK_ACCESS_NET_CONNECT_TCP;
+#endif
+#if defined(LANDLOCK_ACCESS_NET_BIND_TCP) && \
+    defined(LANDLOCK_ACCESS_NET_BIND_UDP) && \
+    defined(LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP)
+    if (abi >= 10)
+        handled_net |= LANDLOCK_ACCESS_NET_BIND_UDP |
+                       LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP;
+#endif
+
     struct landlock_ruleset_attr ruleset_attr = {
         .handled_access_fs = handled,
     };
+#if defined(LANDLOCK_ACCESS_NET_BIND_TCP) && \
+    defined(LANDLOCK_ACCESS_NET_CONNECT_TCP)
+    ruleset_attr.handled_access_net = handled_net;
+#endif
 
     /* ABI v6+ ve LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET derleme zamanında
      * mevcutsa: domain-dışı abstract unix soketlere connect'i kapat.
@@ -478,6 +542,11 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
     s_landlock_active = true;
 
     close(ruleset_fd);
+
+    if (handled_net != 0)
+        NOX_INFO(LOG_MOD_MAIN,
+                 "landlock: ağ bind/connect/send reddedildi "
+                 "(net-port kuralı yok)");
 
     NOX_INFO(LOG_MOD_MAIN,
              "landlock: sandbox aktif — downloads RW + config RO + "

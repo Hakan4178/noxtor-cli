@@ -92,15 +92,16 @@ cd noxtor-cli && make clean && make release
   against Cacophony test vectors
 - 🕳 **Memory hygiene** — Critical keys and data are wiped from RAM
   immediately after use
-- 👻 **Ghost mode** — Disable SQLite entirely; leave zero forensic trace
+- 👻 **Ghost mode** — Disable SQLite entirely (known gap: incoming file
+  transfers still write to `downloads/` in ghost mode)
 - 🛡️ **Seccomp sandboxing** — Three-stage seccomp policy blocks TCP, UDP,
   raw sockets, NETLINK, clone, and dangerous syscalls. From stage 3 on,
   `socket()` is **allow-listed**: only `AF_UNIX` may be created, every
   other address family is killed at the kernel level — all network I/O is
   restricted to AF_UNIX (Tor control, SOCKS, peer connections only)
 - ✊️ **Censorship evasion** — obfs4 and Snowflake bridge support
-- 🧪 **Fuzz-tested parsers** — All external-input parsers individually
-  fuzzed for memory safety
+- 🧪 **Fuzz-tested parsers** — External-input parsers covered by 10 AFL++
+  targets (see `docs/FUZZING.md`)
 - 📏 **C23 · ASan/UBSan · -fanalyzer** Zero errors across all
   sanitizers
 
@@ -120,6 +121,7 @@ Please report vulnerabilities responsibly.
 - Noise XX implementation passes Cacophony test vectors ✅
 - 0 errors under ASan / UBSan / -fanalyzer ✅
 - All parsers handling external input have been fuzz-tested ✅
+  (10 AFL++ targets; see `docs/FUZZING.md`)
 - Sensitive memory is actively wiped after use ✅
 - Handshake claim is signed with the onion Ed25519 key and the
   public key is recovered from the v3 address (checksum enforced);
@@ -134,7 +136,8 @@ Please report vulnerabilities responsibly.
 **What hasn't been done yet:**
 - Independent third-party audit
 - QR support
-- Kernel < 5.15 fallback path
+- Automatic kernel < 5.15 fallback (startup aborts on unsupported kernels
+  unless `--allow-unsandboxed-fs` is explicitly given)
 - Group Chat
 
 
@@ -145,7 +148,7 @@ system calls as the process matures:
 
 | Stage | When | What's blocked |
 |---|---|---|
-| 1 | After key derivation | `process_vm_readv`, `ptrace`, `io_uring`, `userfaultfd`, `perf_event_open` |
+| 1 | Early constructor (before `main`) | `process_vm_readv`, `ptrace`, `io_uring`, `userfaultfd`, `perf_event_open` |
 | 2 | After Tor hidden service | `fork`, `execve`, `mount`, `reboot`, `socket(AF_INET/AF_INET6/AF_NETLINK/AF_PACKET/...)`, dangerous `prctl` options |
 | 3 | Event loop start | `clone` (all), **`socket()` allow-list: only `AF_UNIX`**, `symlink`, `link`, `chmod`, `chown` |
 
@@ -185,8 +188,8 @@ in a **Linux TTY** for maximum isolation.
 | libsqlite3-dev | Local message storage |
 | libseccomp-dev | Syscall sandboxing |
 | tor | Onion routing |
-| obfs4proxy | Bridge / DPI evasion |
-| snowflake | Censorship circumvention |
+| obfs4proxy | Bridge / DPI evasion (optional; obfs4 transport only) |
+| snowflake | Censorship circumvention (optional; Snowflake transport only) |
 
 ---
 

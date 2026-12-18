@@ -7,7 +7,8 @@
 | `make` / `make debug` | ASan + UBSan açık, `-O0`, debug sembolleri | Günlük geliştirme |
 | `make release` | `-O2 -fhardened -DNDEBUG`; **Linux x86'da** CET + Shadow Stack, **Android'de CET yok** | Dağıtım binary'si |
 | `make android release` | Android/arm64 profili: Landlock + uygulama seccomp yok, x86 asm yok | Termux / arm64 |
-| `make test` | Tüm `tests/test_*.c` binary'leri ASan/UBSan altında | Commit öncesi |
+| `make test` | `tests/test_*.c` süitleri (legacy `test_seccomp.c`, `cbmc_*`, `fuzz_*`, spike ve `tests/red/` hariç) + CET stub ikilisi + 4 e2e kapısı, ASan/UBSan altında | Commit öncesi |
+| `make test-open-chain` | K-26 + T-15 açık saldırgan zinciri — **bilerek kırmızı**, `make test` dışı | Açıklar kapanınca yeşile döner |
 | `make analyze` | GCC `-fanalyzer` statik analiz | Büyük değişiklik sonrası |
 | `make differential` | noise.c ↔ noise-c referansı, bayt-bayt karşılaştırma | Kripto/frame değişikliği sonrası |
 | `make differential-gate` | Aynı kapı + kanıt kaydı; uyuşmazlıkta exit≠0 | CI / periyodik doğrulama |
@@ -57,6 +58,11 @@
 ## Test (`make test`)
 
 - Her `tests/test_*.c` ayrı binary olarak derlenir; `src/main.c` hariç tüm modüller linklenir.
+  Kapsam dışı: legacy `tests/test_seccomp.c` (ayrı `make seccomp-test` hedefi),
+  `tests/cbmc_*.c`, `tests/fuzz_*.c`, `tests/noise_star_*.c` spike'ı ve
+  `tests/red/` (bilerek kırmızı `test-open-chain`). Ek olarak
+  `test_cet_shstk_no_x86_asm` stub ikilisi ve 4 e2e kapısı (onion derive,
+  Tor detach, seccomp bad-patch dedektörü, NO_SECCOMP build) koşar.
 - ASan/UBSan aktif; alt kapılar ayrı hedeflerle de koşulabilir
   (ör. `make test-tor-detach`, `make seccomp-test`).
 - Çıktı: başarı/başarısız test listesi (sabit bir test sayısı yok; yeni testler ekleniyor).

@@ -794,7 +794,7 @@ void process_peer_frames(struct peer_session *ps, struct app_state *state,
 
 static const struct nox_ll_gate_ops g_default_ll_gate_ops = {
   .abi_version = landlock_abi_version,
-  .open_socks = landlock_open_unix_socket_fd,
+  .open_socks = landlock_open_unix_socket_at,
   .sandbox_init = landlock_sandbox_init,
   .is_active = landlock_is_active,
   .close_fd = close,
@@ -847,8 +847,9 @@ bool event_loop_landlock_gate(struct app_state *state,
     if (ll_abi >= 9) {
       /* Tor Landlock'tan önce spawn edildi; socks.sock domain dışında.
        * Yalnız bu inode'a dosya düzeyinde istisna tanınacak. fd'yi
-       * path'e geri dönmeden doğrula ve init'e anchor olarak ver. */
-      socks_fd = ops->open_socks(state->socks_path);
+       * doğrulanmış tor_data_fd + tek bileşen adıyla aç; path string'ine
+       * geri dönme ve init'e anchor olarak ver. */
+      socks_fd = ops->open_socks(state->tor_data_fd, "socks.sock");
       if (socks_fd < 0) {
         NOX_ERROR(LOG_MOD_MAIN,
                   "landlock: socks.sock açılamadı/doğrulanamadı (%s)",

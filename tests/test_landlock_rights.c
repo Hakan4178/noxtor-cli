@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * test_landlock_rights.c — Landlock hak maskeleme + F1/F3.
  * C-1/C-2 saf maske; gerçek kernelde downloads/config/tor_data erişim
- * sınırları; ABI<9 ve Landlock yoksa ilgili katman SKIP.
+ * sınırları; ABI≥4 TCP bind/connect, ABI≥10 UDP bind/connect/send;
+ * ABI<9 ve Landlock yoksa ilgili katman SKIP.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -188,6 +190,105 @@ static int connect_unix(const char *path) {
     return rc;
 }
 
+/* ── Ağ katmanı yardımcıları (ABI >= 4) ───────────────────────────
+ * Sandbox sonrası TCP connect/bind denemeleri. Kural eklenmediği için
+ * beklenen sonuç EACCES'tir; seccomp bu testte yüklü değildir. */
+#if defined(LANDLOCK_ACCESS_NET_BIND_TCP) && \
+    defined(LANDLOCK_ACCESS_NET_CONNECT_TCP)
+static int connect_tcp_loopback(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
+static int bind_tcp_loopback(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+#endif
+
+/* ── UDP ağ katmanı yardımcıları (ABI >= 10) ───────────────────────
+ * Sandbox sonrası UDP bind/connect/sendto denemeleri. Kural eklenmediği
+ * için beklenen sonuç EACCES'tir; seccomp bu testte yüklü değildir. */
+#if defined(LANDLOCK_ACCESS_NET_BIND_UDP) && \
+    defined(LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP)
+static int bind_udp_loopback(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
+static int connect_udp_loopback(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
+static int sendto_udp_loopback(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    static const char byte = 'x';
+    int rc = (int)sendto(fd, &byte, 1, 0,
+                         (struct sockaddr *)&addr, sizeof(addr));
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+#endif
+
 /* Geçersiz fd ile init'in fail-closed döndüğünü ayrı child'da doğrula
  * (başarısız init ana test sürecini kilitlemesin). */
 static int run_init_expect_config_fail(int cfg_fd, int dl_fd, int td_fd,
@@ -234,9 +335,12 @@ static int run_integration(void) {
     char td_name[64] = {0};
     char socks_path[sizeof(((struct sockaddr_un *)0)->sun_path)] = {0};
     char control_path[sizeof(((struct sockaddr_un *)0)->sun_path)] = {0};
+    char other_path[sizeof(((struct sockaddr_un *)0)->sun_path)] = {0};
+    char hardbase_path[sizeof(((struct sockaddr_un *)0)->sun_path)] = {0};
     char regular_path[NOX_PATH_MAX] = {0};
     int dl_fd = -1, out_fd = -1, cfg_fd = -1, td_fd = -1;
     int socks_fd = -1, socks_listener = -1, control_listener = -1;
+    int other_listener = -1, hard_listener = -1, hard_fd = -1;
     int regular_fd = -1, td_file_fd = -1;
     int rc = 1;
     int abi = -1;
@@ -307,22 +411,54 @@ static int run_integration(void) {
                           "%s/control.sock", out_dir);
         int n3 = snprintf(regular_path, sizeof(regular_path),
                           "%s/notasock", out_dir);
+        int n4 = snprintf(other_path, sizeof(other_path),
+                          "%s/other.sock", out_dir);
+        int n5 = snprintf(hardbase_path, sizeof(hardbase_path),
+                          "%s/hardbase.sock", out_dir);
         if (n1 <= 0 || (size_t)n1 >= sizeof(socks_path) ||
             n2 <= 0 || (size_t)n2 >= sizeof(control_path) ||
-            n3 <= 0 || (size_t)n3 >= sizeof(regular_path)) {
+            n3 <= 0 || (size_t)n3 >= sizeof(regular_path) ||
+            n4 <= 0 || (size_t)n4 >= sizeof(other_path) ||
+            n5 <= 0 || (size_t)n5 >= sizeof(hardbase_path)) {
             printf("  [FAIL] test soket yolu çok uzun\n");
             goto cleanup;
         }
 
         socks_listener = make_unix_listener(socks_path);
         control_listener = make_unix_listener(control_path);
-        if (socks_listener < 0 || control_listener < 0) {
+        other_listener = make_unix_listener(other_path);
+        hard_listener = make_unix_listener(hardbase_path);
+        if (socks_listener < 0 || control_listener < 0 ||
+            other_listener < 0 || hard_listener < 0) {
             printf("  [FAIL] Unix listener oluşturulamadı (errno=%d %s)\n",
                    errno, strerror(errno));
             goto cleanup;
         }
 
-        socks_fd = landlock_open_unix_socket_fd(socks_path);
+        /* Hardlink'li soket: _at API'si EACCES verir; ham O_PATH fd ile
+         * init'e verilirse st_nlink != 1 → NOX_ERR_CONFIG (defense in depth). */
+        if (linkat(out_fd, "hardbase.sock", out_fd, "hard.sock", 0) == 0) {
+            hard_fd = openat(out_fd, "hard.sock",
+                             O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            if (hard_fd < 0) {
+                printf("  [FAIL] hardlink O_PATH fd açılamadı (errno=%d %s)\n",
+                       errno, strerror(errno));
+                goto cleanup;
+            }
+            errno = 0;
+            int hl_rc = landlock_open_unix_socket_at(out_fd, "hard.sock");
+            CHECK(hl_rc < 0 && errno == EACCES,
+                  "hardlink'li soket _at → EACCES (nlink>1)");
+            if (hl_rc >= 0)
+                close(hl_rc);
+            CHECK(run_init_expect_config_fail(cfg_fd, dl_fd, td_fd, hard_fd) == 0,
+                  "hardlink'li socks fd → init fail-closed (nlink>1)");
+        } else {
+            printf("  [SKIP] hardlink desteklenmiyor (errno=%d %s)\n",
+                   errno, strerror(errno));
+        }
+
+        socks_fd = landlock_open_unix_socket_at(out_fd, "socks.sock");
         if (socks_fd < 0) {
             printf("  [FAIL] socks O_PATH fd açılamadı (errno=%d %s)\n",
                    errno, strerror(errno));
@@ -331,7 +467,7 @@ static int run_integration(void) {
 
         /* F1-N2/N3: yardımcı, dizin ve normal dosyayı reddetmeli */
         errno = 0;
-        int dir_probe = landlock_open_unix_socket_fd(out_dir);
+        int dir_probe = landlock_open_unix_socket_at(td_fd, "Cached");
         CHECK(dir_probe < 0 && errno == ENOTSOCK,
               "dizin fd'si reddedilir (F1-N2)");
         if (dir_probe >= 0)
@@ -344,7 +480,7 @@ static int run_integration(void) {
             goto cleanup;
         }
         errno = 0;
-        int file_probe = landlock_open_unix_socket_fd(regular_path);
+        int file_probe = landlock_open_unix_socket_at(out_fd, "notasock");
         CHECK(file_probe < 0 && errno == ENOTSOCK,
               "normal dosya reddedilir (F1-N3)");
         if (file_probe >= 0)
@@ -536,6 +672,77 @@ static int run_integration(void) {
             failed = 1;
         }
 
+        /* ── Ağ katmanı: ABI >= 4'te TCP bind/connect default-deny ── */
+#if defined(LANDLOCK_ACCESS_NET_BIND_TCP) && \
+    defined(LANDLOCK_ACCESS_NET_CONNECT_TCP)
+        if (abi >= 4) {
+            errno = 0;
+            int cr = connect_tcp_loopback(1);
+            if (cr < 0 && errno == EACCES) {
+                printf("  [ OK ] TCP connect → EACCES (ağ katmanı)\n");
+            } else {
+                printf("  [FAIL] TCP connect engellenmedi "
+                       "(rc=%d errno=%d %s) — ağ katmanı\n",
+                       cr, errno, strerror(errno));
+                failed = 1;
+            }
+
+            errno = 0;
+            int br = bind_tcp_loopback(0);
+            if (br < 0 && errno == EACCES) {
+                printf("  [ OK ] TCP bind → EACCES (ağ katmanı)\n");
+            } else {
+                printf("  [FAIL] TCP bind engellenmedi "
+                       "(rc=%d errno=%d %s) — ağ katmanı\n",
+                       br, errno, strerror(errno));
+                failed = 1;
+            }
+        } else {
+            printf("  [SKIP] ABI < 4 — TCP ağ katmanı testleri atlandı\n");
+        }
+#endif
+
+        /* ── Ağ katmanı: ABI >= 10'da UDP bind/connect/send default-deny ── */
+#if defined(LANDLOCK_ACCESS_NET_BIND_UDP) && \
+    defined(LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP)
+        if (abi >= 10) {
+            errno = 0;
+            int br = bind_udp_loopback(0);
+            if (br < 0 && errno == EACCES) {
+                printf("  [ OK ] UDP bind → EACCES (ağ katmanı)\n");
+            } else {
+                printf("  [FAIL] UDP bind engellenmedi "
+                       "(rc=%d errno=%d %s) — ağ katmanı\n",
+                       br, errno, strerror(errno));
+                failed = 1;
+            }
+
+            errno = 0;
+            int cr = connect_udp_loopback(53);
+            if (cr < 0 && errno == EACCES) {
+                printf("  [ OK ] UDP connect → EACCES (ağ katmanı)\n");
+            } else {
+                printf("  [FAIL] UDP connect engellenmedi "
+                       "(rc=%d errno=%d %s) — ağ katmanı\n",
+                       cr, errno, strerror(errno));
+                failed = 1;
+            }
+
+            errno = 0;
+            int sr = sendto_udp_loopback(53);
+            if (sr < 0 && errno == EACCES) {
+                printf("  [ OK ] UDP sendto → EACCES (ağ katmanı)\n");
+            } else {
+                printf("  [FAIL] UDP sendto engellenmedi "
+                       "(rc=%d errno=%d %s) — ağ katmanı\n",
+                       sr, errno, strerror(errno));
+                failed = 1;
+            }
+        } else {
+            printf("  [SKIP] ABI < 10 — UDP ağ katmanı testleri atlandı\n");
+        }
+#endif
+
         /* F1: yalnız socks.sock'a connect serbest, control.sock EACCES */
         if (abi >= 9) {
             errno = 0;
@@ -556,6 +763,18 @@ static int run_integration(void) {
                 printf("  [FAIL] control.sock connect engellenmedi "
                        "(rc=%d errno=%d %s) — F1-I2/I3\n",
                        ctrl_rc, errno, strerror(errno));
+                failed = 1;
+            }
+
+            errno = 0;
+            int other_rc = connect_unix(other_path);
+            if (other_rc < 0 && errno == EACCES) {
+                printf("  [ OK ] diğer pathname soket connect → EACCES "
+                       "(F1-I2/I3)\n");
+            } else {
+                printf("  [FAIL] diğer pathname soket connect engellenmedi "
+                       "(rc=%d errno=%d %s) — F1-I2/I3\n",
+                       other_rc, errno, strerror(errno));
                 failed = 1;
             }
         } else {
@@ -590,14 +809,22 @@ static int run_integration(void) {
 cleanup:
     /* child'ın çıkarmadığı olası kalıntı dosyayı temizle */
     if (socks_fd >= 0) close(socks_fd);
+    if (hard_fd >= 0) close(hard_fd);
     if (socks_listener >= 0) close(socks_listener);
     if (control_listener >= 0) close(control_listener);
+    if (other_listener >= 0) close(other_listener);
+    if (hard_listener >= 0) close(hard_listener);
     if (regular_fd >= 0) close(regular_fd);
     if (td_file_fd >= 0) close(td_file_fd);
     if (socks_path[0] != '\0') (void)unlink(socks_path);
     if (control_path[0] != '\0') (void)unlink(control_path);
+    if (other_path[0] != '\0') (void)unlink(other_path);
+    if (hardbase_path[0] != '\0') (void)unlink(hardbase_path);
     if (regular_path[0] != '\0') (void)unlink(regular_path);
-    if (out_fd >= 0) (void)unlinkat(out_fd, "td_notdir", 0);
+    if (out_fd >= 0) {
+        (void)unlinkat(out_fd, "hard.sock", 0);
+        (void)unlinkat(out_fd, "td_notdir", 0);
+    }
     if (dl_fd >= 0) (void)unlinkat(dl_fd, "probe.bin", 0);
 
     /* F3 fixture temizliği — parent sandbox'sız, path serbest */

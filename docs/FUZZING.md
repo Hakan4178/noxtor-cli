@@ -32,10 +32,10 @@ Bu belgede projedeki fuzzer altyapısı, aktif olarak fuzz edilen fonksiyonlar v
     *   **Açıklama:** Kullanıcının veya otomasyon arayüzünün terminale girdiği komut satırlarını (`/msg`, `/add`, `/connect` vb.) ayrıştırır ve ilgili modüllere yönlendirir.
     *   **Amaç:** Hatalı boşluklar, kontrol karakterleri veya aşırı uzun parametrelerin neden olabileceği parser çökmelerini (crash) tespit etmek.
 
-*   **`file_transfer_handle_rx(struct app_state *state, const uint8_t *payload, uint32_t len)`**
+*   **`file_transfer_handle_rx(struct app_state *state, struct peer_session *ps, uint8_t *pt, uint32_t pt_len)`**
     *   **Dosya:** `src/file_transfer.c`
     *   **Harness:** `fuzz/fuzz_file_transfer.c`
-    *   **Açıklama:** Dosya transferi sırasında karşı taraftan gelen dosya paketlerini (Metadata veya veri blokları) alır, şifresini çözer ve diske yazar.
+    *   **Açıklama:** Dosya transferi sırasında karşı taraftan gelen düz metin payload'ı (METADATA veya veri bloğu) işler: dosya adı sanitize + disk yazımı + hash doğrulaması. Şifre çözme bu fonksiyonda **değil**, `event_loop`'taki AEAD katmanında yapılır; harness'a çözülmüş `pt` verilir.
     *   **Amaç:** Dosya metadata ayrıştırma mantığında, hash kontrollerinde veya disk yazma işlemlerinde oluşabilecek olası buffer overflow, integer overflow veya mantıksal hataları yakalamak.
 
 *   **`process_stdin_events(struct app_state *state)`**
@@ -62,6 +62,12 @@ Bu belgede projedeki fuzzer altyapısı, aktif olarak fuzz edilen fonksiyonlar v
     *   **Açıklama:** Noise XX el sıkışma mesajlarını (`msg0` / `msg1` / `msg2`) çözen state machine'in parser dayanıklılığını test eder. Girdinin ilk byte'ı kontrol bayrağıdır: initiator/responder, msg_index başlangıcı (0..3; 3 = invalid → STATE error), remote key injection. Production prologue (`"Live Libre or Die"`, `src/noise.c`) kullanılarak code path eşleşmesi sağlanır.
     *   **Amaç:** Truncation, length overflow, malformed token sırası, rastgele remote key, invalid msg_index gibi durumlarda DH hesaplama, MixKey/MixHash, AEAD decrypt ve state machine'in hata yollarının UB / OOB / leak üretmediğini doğrulamak.
 
+*   **Onion claim parse zinciri (`crypto_onion_pubkey` / `crypto_onion_verify`)**
+    *   **Dosya:** `src/crypto.c`, `src/network.c` (`validate_onion_address` zinciri)
+    *   **Harness:** `fuzz/fuzz_onion_bind.c`
+    *   **Açıklama:** v3 onion adres parse (uzunluk + `.onion` suffix + base32 decode + version `0x03` + SHA3-256 checksum) ve tam claim parse (pubkey çıkarımı + Ed25519 imza doğrulaması). Girdi düzeni: `[0..31]` static_pub, `[32..95]` sig, `[96..n]` adres string'i.
+    *   **Amaç:** Malformed adres/claim girdilerinde fonksiyonların crash/UB yerine yalnızca `NOX_OK` / `NOX_ERR_*` dönmesini doğrulamak.
+
 ---
 
 ## 2. Diferansiyel ve İkinci Oracle
@@ -86,6 +92,9 @@ Bu belgede projedeki fuzzer altyapısı, aktif olarak fuzz edilen fonksiyonlar v
 ## 3. Gelecek Yol Haritası
 
 *   `[ ]` Yeni planlanan hedef yok; aktif hedefler §1'de, diferansiyel kapı §2'de.
+*   Not: `fuzz/fuzz_noise.c` dosyası repoda mevcuttur ancak `Makefile`'daki
+    `fuzz` hedefi kapsamına **dahil değildir** (10 hedefin listesi `Makefile`'da);
+    bağlanana kadar aktif fuzz hedefi sayılmaz.
 
 ---
 
@@ -110,6 +119,7 @@ make fuzz-run-stdin_events   # stdin olay akışı ve tamponlama fuzzing'i başl
 make fuzz-run-ctrl           # Tor kontrol protokolü fuzzer'ını başlatır
 make fuzz-run-socks5         # socks5 protokol fuzzer'ını başlatır
 make fuzz-run-handshake      # Noise XX state machine (handshake_read) fuzzer'ını başlatır
+make fuzz-run-onion_bind     # Onion claim parse zinciri fuzzer'ını başlatır
 make differential            # noise-c referansıyla bayt-bayt karşılaştırma
 make differential-gate       # kanıt kaydı üretir; uyuşmazlıkta exit≠0 (CI kapısı)
 make noise-star-spike        # opsiyonel HACL* ikinci oracle (HACL* kurulu olmalı)

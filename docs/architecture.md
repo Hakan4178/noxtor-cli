@@ -857,6 +857,10 @@ ama satır sonlarını korur. `test_frontend` 19/19, `test_ansi_strip` 19/19,
 │    (available=ABI detectable, active=restrict_self sonrası — is_available usable değil) │
 │  • F1/ABI≥9: pathname Unix connect kısıtlı; yalnız     │
 │    Tor socks.sock inode'una RESOLVE_UNIX istisnası      │
+│    (openat(tor_data_fd,"socks.sock"), O_NOFOLLOW,       │
+│    st_nlink==1; Tor kimliği bu istisnayla kanıtlanmaz)  │
+│  • ABI≥4: TCP bind/connect default-deny (kural yok)     │
+│  • ABI≥10: UDP bind/connect/send reddedilir (kural yok) │
 │  • F3: config yalnız READ_FILE|READ_DIR; silme yalnız  │
 │    tor_data_<pid> (REMOVE_FILE|REMOVE_DIR); torrc orada │
 │  • F2: Tor control fd HS + seed↔adres doğrulaması sonrası│
@@ -908,13 +912,45 @@ kısıtlama garantisi değildir: `handled` dışındaki bir hak Landlock
 tarafından uygulanmaz. Örneğin ABI<3'te `TRUNCATE` kural maskesinden
 düşer, ama truncate hiç kısıtlanmaz; sandbox öncesi açılmış fd'ler de
 (F4) geriye dönük kapsanmaz. Ayrıntı: `src/landlock_sandbox.c` ve
-`include/landlock_sandbox.h` yorumları; `test_landlock_rights` **24/24**.
+`include/landlock_sandbox.h` yorumları; `test_landlock_rights` **26/26**.
 
 **F1 ABI notu:** Pathname Unix `connect` kısıtı yalnız Landlock ABI ≥ 9
 (Linux 7.1+) ile etkindir. ABI < 9'da dosya sistemi sınırlaması çalışır,
 ancak pathname Unix soketlerine `connect` kısıtlanamaz; uygulama görünür
 uyarı basar. `--require-landlock-resolve-unix` bu durumda fail-closed
 yapar.
+
+**F1 socks istisnası (2026-12-18):** ABI ≥ 9'da `socks_fd`, doğrulanmış
+`state->tor_data_fd` anchor'ına
+`openat(tor_data_fd, "socks.sock", O_PATH|O_NOFOLLOW|O_CLOEXEC)` ile
+bağlanır; ad tek bileşendir (boş, `/`, `.`, `..` reddedilir) ve `fstat`
+`S_ISSOCK`, `st_uid == geteuid()`, `st_nlink == 1` kontrollerini yapar.
+`landlock_sandbox_init()` aynı nlink kontrolünü tekrarlar. Bu, istisnanın
+yol/TOCTOU yüzeyini daraltır ve hardlink'li soketi reddeder; **Tor
+endpoint kimliğini kanıtlamaz** — gerçek SOCKS bağlantısının peer PID/UID
+doğrulaması `socks5_connect()`/`tor_verify_peer()` (`SO_PEERCRED`)
+tarafında kalır. Sözleşme testleri: `test_landlock_openat` **14/14**,
+`test_landlock_rights` **26/26**, `test_landlock_gate` **107/107**.
+
+**Landlock ağ katmanı (TCP ABI ≥ 4 / Linux 6.7+, UDP ABI ≥ 10 / Linux 7.2+):**
+`handled_access_net` ABI ≥ 4'te `LANDLOCK_ACCESS_NET_BIND_TCP |
+LANDLOCK_ACCESS_NET_CONNECT_TCP`, ABI ≥ 10'da ek olarak
+`LANDLOCK_ACCESS_NET_BIND_UDP | LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP`
+olarak ayarlanır ve **hiç `LANDLOCK_RULE_NET_PORT` kuralı eklenmez**; bu,
+tüm TCP `bind`/`connect` ve UDP `bind`/`connect`/`sendto`/`sendmsg`
+çağrılarının default-deny olması demektir. UDP'de `CONNECT_SEND_UDP` hem
+`connect()` ile hedef port atamayı hem de `sendto()`/`sendmsg()` ile paket
+göndermeyi kapsar; ilk datagram veya hedef atama otomatik ephemeral bind
+tetikleyebildiğinden `BIND_UDP` de handled'dır. Parent hiç TCP/UDP
+kullanmaz (Tor ayrı süreç, IPC AF_UNIX); seccomp `socket()`'i zaten
+engellediği için bu katman öncelikle sandbox öncesi açılmış fd'lerin
+sonraki `connect`/`bind`/`send` çağrılarını kapatır. Gelecekte parent'a
+TCP/UDP eklenirse `LANDLOCK_RULE_NET_PORT` ile port istisnası zorunludur.
+ABI < 4'te alan sıfır kalır; eski header'larda TCP makroları `#ifdef`,
+UDP makroları TCP makrosu varsa UAPI sabit değerleriyle fallback + `#ifdef`
+ile korunur (ABI < 10'da runtime'da eklenmez).
+`test_landlock_rights`, ABI ≥ 4'te TCP `connect`/`bind`, ABI ≥ 10'da
+UDP `bind`/`connect`/`sendto` → `EACCES` entegrasyonunu doğrular.
 
 **F5 fail-closed matrisi:** `landlock_fs_policy_decide()` (`src/landlock_sandbox.c`)
 eksik config/downloads fd'sini, `init OK` olmasına rağmen `!landlock_is_active()`
@@ -926,7 +962,7 @@ durumunda uyarıyla devam sağlar; diğer hataları bypass etmez. ABI probe'unda
 `tests/test_landlock_policy.c` ile **14/14** doğrulanır; ABI errno
 sınıflandırması ve `event_loop_landlock_gate()` üzerinden gerçek abort
 yolu (`state->running = false`, init/socks sırası) fake ops ile
-`tests/test_landlock_gate.c` içinde **105/105** doğrulanır; iki test de
+`tests/test_landlock_gate.c` içinde **107/107** doğrulanır; iki test de
 kernel gerektirmez.
 
 **Android/arm64 build ayrımı:** Yalnız `make android release` build'i
@@ -964,11 +1000,12 @@ gerekir. Peer trafiği etkilenmez: karşı tarafın `listen.sock`'una Tor
 **Landlock ABI eşlemesi (upstream `landlock(7)`, man-pages 6.19):**
 ABI 1 = 5.13 · 2 = 5.19 (`REFER`) · 3 = 6.2 (`TRUNCATE`) · 4 = 6.7 (TCP) ·
 5 = 6.10 (`IOCTL_DEV`) · 6 = 6.12 (`SCOPE_*`) · 7 = 6.15 (log bayrakları) ·
-8 = **7.0** (`TSYNC`) · 9 = **7.1** (`RESOLVE_UNIX`). Kullanılan özellikler
-ABI'ye göre koşullu eklenir; ABI 9 üstü özellikler (UDP ağ hakları,
-`quiet_*`, `NO_NEW_PRIVS`, capability/namespace izinleri) **bilinçli olarak
-kullanılmıyor** — gerekçe ve güncel durum: `docs-priv/KONSOLIDE-BULGULAR.md`
-§18.5 (L-3).
+8 = **7.0** (`TSYNC`) · 9 = **7.1** (`RESOLVE_UNIX`) · 10 = **7.2** (UDP).
+Kullanılan özellikler ABI'ye göre koşullu eklenir; ABI 10'un UDP ağ
+hakları (`BIND_UDP`/`CONNECT_SEND_UDP`) ABI ≥ 10'da kullanılır; `quiet_*`,
+ABI 11 `NO_NEW_PRIVS` ve ABI 12 capability/namespace izinleri **bilinçli
+olarak kullanılmıyor** — gerekçe ve güncel durum:
+`docs-priv/KONSOLIDE-BULGULAR.md` §18.5 (L-3).
 
 ### 10.2 Seccomp Aşamaları
 
@@ -1088,7 +1125,7 @@ mapping kurmaz (fail-closed). `test_arena` 24/24.
 
 ## 11. Test Kapsamı
 
-### 11.1 Unit Testler (36 unit süit + 4 e2e — `make test` exit 0)
+### 11.1 Unit Testler (`make test` kapsamı: `tests/test_*.c` süitleri + CET stub + 4 e2e kapısı)
 
 | Test Dosyası | Test Sayısı | Kapsadığı Fonksiyonlar |
 |--------------|-------------|------------------------|
@@ -1098,7 +1135,7 @@ mapping kurmaz (fail-closed). `test_arena` 24/24.
 | `test_cet_shstk.c` | 3 (+3 stub) | CET-SS kilidi, fork-CP self-test sonuçları; `NOX_NO_X86_ASM` stub'ı |
 | `test_chunk_size.c` | 8 | UTF-8 güvenli chunk noktası |
 | `test_crypto.c` | 10 | Argon2id, subkey, salt, identity roundtrip, Ed25519→Curve25519 |
-| `test_database.c` | 5 | DB open/close, contacts, wrong key, queue, history |
+| `test_database.c` | 11 | DB open/close, contacts, wrong key, queue (+rollback tamlığı), history (limit/sıra), peer izolasyonu, summary, sınırlar, adversarial tamper |
 | `test_event_frames.c` | 35 | Frame parsing/routing, H2/H3, K-14 CTRL fail-fast, B1 trickle/T2, B2a gerçek-handshake |
 | `test_file_transfer.c` | 15 | TX/RX, kota, chunk timeout, T-03 METADATA kısmi yazım, T-04/K-29 sniff, fatal flush, 100-chunk akış/hash |
 | `test_frame_queue.c` | 6 | TX kuyruğu sıra/seq, kısmi yazma, fatal teardown |
@@ -1106,8 +1143,9 @@ mapping kurmaz (fail-closed). `test_arena` 24/24.
 | `test_frame_queue_contract.c` | 8 | `arm_tx` fail-closed + EPOLLOUT ilgisi, **zeroize sızıntı kanıtı**, reset'te tx_seq monoton, peer izolasyonu, EINTR stresi |
 | `test_c1_text_paths.c` | 10 | TEXT kuyruklama, segmented AEAD sırası, kuyruk dolu/AGAIN, EPOLLOUT liveness |
 | `test_frontend.c` | 19 | Dispatch, FE_SYSTEM/FE_ERROR strip, TUI no-op |
-| `test_landlock_rights.c` | 24 | Landlock hak maskeleme + F1 RESOLVE_UNIX + F3 config/tor_data (birim + entegrasyon) |
-| `test_landlock_gate.c` | 105 | ABI probe errno sınıflandırması + event loop Landlock kapısı fault-injection (fake ops; kernel gerektirmez) |
+| `test_landlock_rights.c` | 26 | Landlock hak maskeleme + F1 RESOLVE_UNIX (openat anchor/nlink) + F3 config/tor_data + ABI≥4 TCP ve ABI≥10 UDP bind/connect/send (birim + entegrasyon) |
+| `test_landlock_gate.c` | 107 | ABI probe errno sınıflandırması + event loop Landlock kapısı fault-injection (fake ops; kernel gerektirmez) |
+| `test_landlock_openat.c` | 14 | `landlock_open_unix_socket_at()` sözleşmesi: tek bileşen ad, `O_PATH`/`O_NOFOLLOW`, `S_ISSOCK`/UID/`nlink`, symlink/hardlink reddi (kernel gerektirmez) |
 | `test_landlock_policy.c` | 14 | F5 fail-closed karar matrisi (kernel gerektirmez; Android build'inde de derlenir) |
 | `test_log.c` | 1 | Modül log seviyesi |
 | `test_mdwe.c` | 3 | MDWE prctl politikası |
@@ -1126,7 +1164,7 @@ mapping kurmaz (fail-closed). `test_arena` 24/24.
 | `test_socks_peer.c` | 3 | SOCKS `SO_PEERCRED` doğrulaması |
 | `test_stdin.c` | 16 | Komut ayrıştırma, segmentasyon |
 | `test_time_expiry.c` | 6 | Zaman aşımı predikatları |
-| `test_tofu_epoch.c` | 9 | TOFU epoch/anahtar değişimi |
+| `test_tofu_epoch.c` | 11 | TOFU epoch/anahtar değişimi, bekleyen-peer'a karar bağlama, çoklu-pending'de kararsızlık |
 | `test_tor_peer.c` | 4 | Tor control `SO_PEERCRED` doğrulaması |
 | `test_tx_order.c` | 3 | FILE/TEXT/METADATA wire sırası / nonce sırası |
 | `test_wire_hardening.c` | 9 | Wire format sertleştirmesi |
@@ -1171,8 +1209,9 @@ B2a kapandı; B2b (iki ayrı süreç + Tor) kullanıcı kararıyla ertelendi
 `test_seccomp_stage3` 57/57 — `sendto` bilinçli istisna (glibc `send()`
 uyumu; `TODO(IPC-SENDTO)`).
 
-`make test` bu nedenle exit 0 döner; 36 unit süit + 4 e2e betiğinin
-tamamı yeşildir.
+`make test` bu nedenle exit 0 döner; kapsam: `tests/test_*.c` süitleri
+(legacy `test_seccomp.c` hariç) + `test_cet_shstk_no_x86_asm` stub ikilisi
++ 4 e2e kapısı (detay: §11.4 / `docs/BUILD.md`).
 
 ### 11.2 Formal Doğrulama (CBMC + ESBMC + ProVerif) — ESKİ / GEÇERSİZ
 
@@ -1223,9 +1262,10 @@ hâlini kapsamaz. Yerel ESBMC 8.6.0 build'i kullanıldı (sistemdeki
 | `fuzz_ctrl` | `fuzz/fuzz_ctrl.c` | tor_control |
 | `fuzz_socks5` | `fuzz/fuzz_socks5.c` | socks5_connect |
 | `fuzz_handshake` | `fuzz/fuzz_handshake.c` | handshake_read |
-| `fuzz_noise` | `fuzz/fuzz_noise.c` | Noise transport |
+| `fuzz_onion_bind` | `fuzz/fuzz_onion_bind.c` | crypto_onion_pubkey / crypto_onion_verify (claim parse) |
+| `fuzz_noise` | `fuzz/fuzz_noise.c` | Noise transport — **dosya mevcut, Makefile `fuzz` hedefinde değil** |
 | Differential | `tests/fuzz_noise_differential.c` | Noise-c referans kütüphane ile differential testing |
-| Differential (star) | `tests/fuzz_noise_differential_noise_star.c` | noise_star referans implementasyon |
+| Noise\* spike (ops.) | `tests/noise_star_handshake_spike.c` | HACL\* ikinci oracle `make noise-star-spike` (zorunlu kapı değil) |
 
 **Son koşu (2026-11-13):** 10/10 fuzz hedefi
 `make fuzz FUZZ_CC=/usr/bin/afl-clang-fast` ile derlendi. Kısa gerçek AFL++
@@ -1238,7 +1278,7 @@ kampanyaları `fuzz_ctrl` 120 sn, `fuzz_stdin` 120 sn ve `fuzz_handshake`
 
 ```bash
 # Unit testler
-make test                    # 36 unit süit + 4 e2e — exit 0, ASan+UBSan
+make test                    # test_*.c süitleri + CET stub + 4 e2e — exit 0, ASan+UBSan
                              # (kırmızı yok; C2/T-03/T-04/K-23/K-33/K-07-T-01/B1/B2a kapandı)
 make seccomp-test            # Seccomp canlı kural testi
 
@@ -1319,7 +1359,8 @@ noxtor-cli/
 │   ├── cbmc_stdin.c         # CBMC harness (stdin)
 │   ├── cbmc_validate_onion.c # CBMC harness (onion validation)
 │   ├── fuzz_noise_differential.c         # Noise-c differential
-│   ├── fuzz_noise_differential_noise_star.c # noise_star differential
+│   ├── differential-gate.sh              # differential kapısı + kanıt kaydı
+│   ├── noise_star_handshake_spike.c      # HACL* Noise* spike (opsiyonel)
 │   ├── formal-verify.sh     # Dual formal verification script
 │   ├── proverif/            # ProVerif modeli (XX.noise.active.pv, ...)
 │   ├── test_ansi_strip.c    # ANSI/C0 + K-33 CR/LF/C1/bidi (19)
@@ -1329,7 +1370,7 @@ noxtor-cli/
 │   ├── test_cet_shstk.c     # CET-SS kilidi + self-test (3; +3 stub)
 │   ├── test_chunk_size.c    # UTF-8 chunk noktası (8)
 │   ├── test_crypto.c        # Crypto unit tests (10)
-│   ├── test_database.c      # Database unit tests (5)
+│   ├── test_database.c      # Database unit tests (11)
 │   ├── test_event_frames.c  # Frame/H2/H3/K-14 + B1 trickle + B2a (35)
 │   ├── test_file_transfer.c # Dosya transferi + T-03/T-04/fatal flush (15)
 │   ├── test_frame_queue.c   # C1 TX kuyruğu (6)
@@ -1337,9 +1378,10 @@ noxtor-cli/
 │   ├── test_frame_queue_contract.c # C1 sözleşme/arm_tx/zeroize (8)
 │   ├── test_c1_text_paths.c # C1 TEXT/kuyruk/EPOLLOUT (10)
 │   ├── test_frontend.c      # Frontend dispatch + T-02 strip (19)
-│   ├── test_landlock_rights.c # Landlock rights + F1/F3 (24)
+│   ├── test_landlock_openat.c   # openat socks sözleşmesi (14)
+│   ├── test_landlock_rights.c # Landlock rights + F1/F3 + TCP/UDP (26)
 │   ├── test_landlock_policy.c # F5 fail-closed matrisi (14)
-│   ├── test_landlock_gate.c   # ABI errno + event loop kapısı (105)
+│   ├── test_landlock_gate.c   # ABI errno + event loop kapısı (107)
 │   ├── test_log.c           # Log seviyesi (1)
 │   ├── test_mdwe.c          # MDWE politikası (3)
 │   ├── test_net_cleanup.c   # Soket/peer temizliği (9)
@@ -1361,7 +1403,7 @@ noxtor-cli/
 │   ├── test_stdin.c         # Komut/segmentasyon (16)
 │   ├── test_support.h       # Ortak saf test helper'ları (static inline)
 │   ├── test_time_expiry.c   # Zaman aşımı (6)
-│   ├── test_tofu_epoch.c    # TOFU epoch (9)
+│   ├── test_tofu_epoch.c    # TOFU epoch (11)
 │   ├── test_tor_peer.c      # Tor control SO_PEERCRED (4)
 │   ├── test_tx_order.c      # FILE/TEXT/METADATA TX sırası (3)
 │   └── test_wire_hardening.c # Wire format sertleştirme (9)
@@ -1371,7 +1413,8 @@ noxtor-cli/
 │   ├── fuzz_file_transfer.c
 │   ├── fuzz_frame_decode.c
 │   ├── fuzz_handshake.c
-│   ├── fuzz_noise.c
+│   ├── fuzz_noise.c     # (Makefile fuzz hedefinde değil)
+│   ├── fuzz_onion_bind.c
 │   ├── fuzz_sanitize.c
 │   ├── fuzz_socks5.c
 │   ├── fuzz_stdin.c
@@ -1379,7 +1422,8 @@ noxtor-cli/
 │   ├── corpus/
 │   └── findings*/
 │
-├── .github/workflows/      # codeql.yml (CodeQL statik analiz)
+├── .github/workflows/      # codeql.yml + differential.yml (CodeQL + noise differential CI)
+├── scripts/                # build-noise-star.sh (HACL* spike kurulumu)
 ├── LICENSE                 # GPL-3.0
 ├── Makefile
 ├── README.md
@@ -1388,38 +1432,42 @@ noxtor-cli/
 
 ---
 
-## 13. RX Fonksiyon Ağacı (5 seviye, proje fonksiyonları — gerçek dış saldırı yüzeyi) Sep 1 2026
+## 13. RX Fonksiyon Ağacı (5 seviye, proje fonksiyonları — gerçek dış saldırı yüzeyi)
+
+> Satır numaraları bilerek yer almıyor: fonksiyon adları ve dosya bölümleri
+> sabittir, satırlar kayar. İsimler güncel koda göre doğrulanmıştır
+> (son tazeleme: 2026-12-18).
 
 ```
-RX §3 — event_loop() → peer_fd EPOLLIN [event_loop.c:721]
-└─ process_peer_frames() [event_loop.c:316] (while recv_pos ≥13, payload kopya sodium_malloc)
-   ├─ frame_header_decode() [network.c:1821] → NOX_ERROR → nox_log_impl [log.c:119]
+RX §3 — event_loop() → peer_fd EPOLLIN
+└─ process_peer_frames() (while recv_pos ≥13, payload kopya sodium_malloc)
+   ├─ frame_header_decode() → NOX_ERROR → nox_log_impl
    │  └─ be32 magic=0xDEADC0DE/type 1-4/len≤4112 — leaf
-   ├─ CTRL (0x04) [event_loop.c:105] → handshake_read() [noise.c:920] → (msg_index<3) handshake_write() [noise.c:753] → write_msg0/1/2 → frame_header_encode [network.c:1805] → writev()
-   │  │  └─ msg_index≥3 → peer_onion payload → validate_onion_address [network.c:63] → db_get_contact [database.c:491] → hash_onion [102] → sodium_memcmp (sabit zamanlı)
-   │  │     ├─ bilinen peer, key eşleşti → handshake_split [974] → symmetric_split [505] → sodium_malloc(session) → EV_SESSION_READY [state_machine.c:231] → ST_ACTIVE → peer_onion set [event_loop.c:237]
-   │  │     ├─ bilinen peer, key değişmiş → tofu_pending=true [254] → EV_HANDSHAKE_DONE → ST_TOFU_PENDING → action_tofu_prompt [349] (MITM uyarısı + fingerprint)
-   │  │     └─ bilinmeyen peer → tofu_pending=true [301] → EV_HANDSHAKE_DONE → ST_TOFU_PENDING → action_tofu_prompt
-   │  │        └─ TOFU kararı (stdin y/n) → EV_TOFU_ACCEPTED → action_tofu_accept [357] → db_add_contact [database.c:408] → sodium_malloc(session) → handshake_split → ST_ACTIVE
-   │  │                                └─ EV_TOFU_REJECTED → action_cleanup [240] → ST_IDLE
-   │  ├─ read_msg0 [805] → symmetric_mix_hash [226] → crypto_generichash_blake2b_* (sodium, leaf)
-   │  │                 └─ symmetric_decrypt_and_hash [427] → cipher_decrypt [144] → encode_nonce [80]
-    │  ├─ read_msg1 [829] → symmetric_mix_hash(re) → noise_dh(e,re) [561] → symmetric_mix_key(ee) [392] → hkdf_blake2b [336] → noise_hmac_blake2b_64 [253]
+   ├─ CTRL (0x04) → handshake_read() → (msg_index<3) handshake_write() → write_msg0/1/2 → frame_header_encode → writev()
+   │  │  └─ msg_index≥3 → peer_onion payload → validate_onion_address → db_get_contact → hash_onion → sodium_memcmp (sabit zamanlı)
+   │  │     ├─ bilinen peer, key eşleşti → handshake_split → symmetric_split → sodium_malloc(session) → EV_SESSION_READY → ST_ACTIVE → peer_onion set
+   │  │     ├─ bilinen peer, key değişmiş → tofu_pending=true → EV_HANDSHAKE_DONE → ST_TOFU_PENDING → action_tofu_prompt (MITM uyarısı + fingerprint)
+   │  │     └─ bilinmeyen peer → tofu_pending=true → EV_HANDSHAKE_DONE → ST_TOFU_PENDING → action_tofu_prompt
+   │  │        └─ TOFU kararı (stdin y/n) → EV_TOFU_ACCEPTED → action_tofu_accept → db_add_contact → sodium_malloc(session) → handshake_split → ST_ACTIVE
+   │  │                                └─ EV_TOFU_REJECTED → action_cleanup → ST_IDLE
+   │  ├─ read_msg0 → symmetric_mix_hash → crypto_generichash_blake2b_* (sodium, leaf)
+   │  │                 └─ symmetric_decrypt_and_hash → cipher_decrypt → encode_nonce
+    │  ├─ read_msg1 → symmetric_mix_hash(re) → noise_dh(e,re) → symmetric_mix_key(ee) → hkdf_blake2b → noise_hmac_blake2b_64
    │  │                 → symmetric_decrypt_and_hash(s) → noise_dh(e,rs) → symmetric_mix_key(es) → symmetric_decrypt_and_hash(payload)
-   │  ├─ read_msg2 [882] → symmetric_decrypt_and_hash(s) → noise_dh(e,rs) → symmetric_mix_key(se) → symmetric_decrypt_and_hash(payload)
-   │  └─ handshake_split [974] → symmetric_split [505] → hkdf→hmac (sodium)
-   ├─ TEXT (0x01) [event_loop.c:371] → seq≠rx_seq → sm_dispatch[EV_SEQ_MISMATCH] [state_machine.c:196]
-   │                 └─ noise_decrypt() [noise.c:1023] → cipher_decrypt [144] → encode_nonce [80] → crypto_aead_chacha20poly1305_ietf_decrypt (sodium)
-   │                    └─ ui_print_incoming() [frontend.c:149] → frontend_emit (dispatch) →
-   │                       ├─ fe_tui_ops (TUI) → tui_chat_append [tui.c:380] → tui_chat_append_colored [385] → tui_refresh_all [586] → tui_draw_sidebar/chat/input
-   │                       └─ fe_ansi_ops (ANSI) → atomic_message [fe_ansi.c:399] → ui_strip_ansi [407] (CSI/OSC/DCS leaf) →
-   │                          print_timestamp_short [364] → calc_current_input_lines [~135] → redraw_input [~215]
-   └─ FILE (0x02) [event_loop.c:414] → file_transfer_handle_rx() [file_transfer.c:547]
-      ├─ sanitize_filename [29] (strrchr/memmove/whitelist, leaf)
-      ├─ open_recv_file [488] → verify_downloads_dir_fd [83] (fstat/S_ISLNK/getuid/0777==0700 strict — dizin; dosya için db:077==0→fchmod 0600) → openat(O_EXCL|O_NOFOLLOW)
-      ├─ write_to_file [471] (write EINTR loop, leaf)
+   │  ├─ read_msg2 → symmetric_decrypt_and_hash(s) → noise_dh(e,rs) → symmetric_mix_key(se) → symmetric_decrypt_and_hash(payload)
+   │  └─ handshake_split → symmetric_split → hkdf→hmac (sodium)
+   ├─ TEXT (0x01) → seq≠rx_seq → sm_dispatch[EV_SEQ_MISMATCH]
+   │                 └─ noise_decrypt() → cipher_decrypt → encode_nonce → crypto_aead_chacha20poly1305_ietf_decrypt (sodium)
+   │                    └─ ui_print_incoming() → frontend_emit (dispatch) →
+   │                       ├─ fe_tui_ops (TUI) → tui_chat_append → tui_chat_append_colored → tui_refresh_all → tui_draw_sidebar/chat/input
+   │                       └─ fe_ansi_ops (ANSI) → atomic_message → ui_strip_ansi (CSI/OSC/DCS leaf) →
+   │                          print_timestamp_short → calc_current_input_lines → redraw_input
+   └─ FILE (0x02) → file_transfer_handle_rx()
+      ├─ sanitize_filename (strrchr/memmove/whitelist, leaf)
+      ├─ open_recv_file → verify_downloads_dir_fd (fstat/S_ISLNK/getuid/0777==0700 strict — dizin; dosya için db:077==0→fchmod 0600) → openat(O_EXCL|O_NOFOLLOW)
+      ├─ write_to_file (write EINTR loop, leaf)
       ├─ crypto_generichash_init/update/final (sodium, BLAKE2b) + fsync/fstatvfs
-      └─ sm_dispatch [state_machine.c:196] EV_FILE_RX_START/DONE + ui_print_error/system/progress [frontend.c:188/171/207] → render [fe_ansi.c]
+      └─ sm_dispatch EV_FILE_RX_START/DONE + ui_print_error/system/progress → render [fe_ansi.c]
 
 Not: sodium/libc (malloc, poll, read, sodium_malloc, crypto_aead_*) leaf olarak filtrelendi; ağaç sadece proje tanımlı fonksiyonları gösterir. Derinlik 5 tam, dış saldırı yüzeyi peel → decode → decrypt → UI/file tek çizgi.
 ```

@@ -54,6 +54,8 @@ struct fake_ops_state {
     int last_tor_data_fd;
     int last_socks_fd;
     int last_closed_fd;
+    int last_open_dirfd;
+    char last_open_name[64];
 };
 
 static struct fake_ops_state g_fake;
@@ -65,9 +67,11 @@ static int fake_abi_version(void) {
     return g_fake.abi_ret;
 }
 
-static int fake_open_socks(const char *path) {
-    (void)path;
+static int fake_open_socks(int dirfd, const char *name) {
     g_fake.open_calls++;
+    g_fake.last_open_dirfd = dirfd;
+    snprintf(g_fake.last_open_name, sizeof(g_fake.last_open_name), "%s",
+             name ? name : "(null)");
     errno = g_fake.socks_errno;
     return g_fake.socks_ret;
 }
@@ -368,6 +372,9 @@ static void test_gate_fd_passing(void) {
     CHECK(g_fake.last_config_fd == 10, "fd aktarımı: config");
     CHECK(g_fake.last_downloads_fd == 11, "fd aktarımı: downloads");
     CHECK(g_fake.last_tor_data_fd == 12, "fd aktarımı: tor_data");
+    CHECK(g_fake.last_open_dirfd == 12, "socks açma: tor_data fd anchor");
+    CHECK(strcmp(g_fake.last_open_name, "socks.sock") == 0,
+          "socks açma: tek bileşen adı");
     CHECK(g_fake.last_socks_fd == 42, "fd aktarımı: socks");
     CHECK(g_fake.last_closed_fd == 42, "fd aktarımı: socks kapatıldı");
 }

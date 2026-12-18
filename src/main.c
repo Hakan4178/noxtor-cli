@@ -935,6 +935,14 @@ int main(int argc, char *argv[]) {
       return 0;
     }
 
+    /* ── 0. tzset() — ilk log/timestamp'ten ÖNCE ─────────────────
+     * localtime_r() ilk çağrısında /etc/localtime'i açabilir. Bu, Landlock
+     * veya seccomp stage 3 yüklendikten SONRA yapılırsa sessizce UTC'ye
+     * düşebilir veya EACCES alabilir. tzset() ilk log çağrısından önce
+     * yapılırsa zaman dilimi önceden çözümlenir ve sonraki sandbox
+     * kısıtlamalarından etkilenmez. */
+    tzset();
+
     /* ── 1. Log sistemi ────────────────────────────────── */
     NOX_INFO(LOG_MOD_MAIN, "%s v%s başlatılıyor", PARANOID_APP_NAME,
              PARANOID_VERSION);
@@ -944,15 +952,6 @@ int main(int argc, char *argv[]) {
              "DİKKAT: Android build x86 CET-SS/IBT kilidi ve Landlock ve uygulama seccomp YOK"
              "Strub/hardbool gibi GCC sertleştirmeleri olmayabilir");
 #endif
-
-     /* ── tzset() — en başta, sandbox'tan ÖNCE ──────────────────
-     * localtime_r() ilk çağrısında /etc/localtime'i açabilir. Bu, Landlock
-     * veya seccomp stage 3 yüklendikten SONRA yapılırsa sessizce UTC'ye
-     * düşebilir veya EACCES alabilir. tzset() erken çağrılırsa zaman dilimi
-     * önceden çözümlenir ve sonraki sandbox kısıtlamalarından etkilenmez.
-     * Not: mevcut kodda ilk NOX_INFO (tzset'ten önce) timestamp kullanır;
-     * kural gereği tzset ilk log çağrısının önüne taşınmalıdır. */
-    tzset();
 
     /* ── 2. Signal handler'lar ─────────────────────────── */
     setup_signal_handlers();

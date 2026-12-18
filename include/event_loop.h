@@ -23,7 +23,7 @@ void event_loop(struct app_state *state);
  * state->running=false yapıldı (çağıran return etmeli). */
 struct nox_ll_gate_ops {
     int       (*abi_version)(void);
-    int       (*open_socks)(const char *path);
+    int       (*open_socks)(int dirfd, const char *name);
     nox_err_t (*sandbox_init)(int config_dir_fd, int downloads_dir_fd,
                               int tor_data_fd, int socks_fd);
     nox_hardbool_t (*is_active)(void);

@@ -1047,8 +1047,8 @@ static nox_err_t wait_for_control_socket(pid_t tor_pid, const char *socket_path,
 
       NOX_WARN(LOG_MOD_TOR,
                "Tor başlatılamadı. Eğer eski bir Tor sürümü kullanıyorsanız, "
-               "yerleşik köprüler (--use-default-bridges) desteklenmiyor "
-               "olabilir. Lütfen Tor sürümünü güncelleyin veya manuel özel "
+               "yerleşik köprüler desteklenmiyor olabilir. "
+               "Lütfen Tor sürümünü güncelleyin veya manuel özel "
                "köprü yapılandırın.");
 
       return NOX_ERR_TOR;

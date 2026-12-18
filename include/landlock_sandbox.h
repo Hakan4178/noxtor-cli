@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * landlock_sandbox.h — Landlock LSM dosya erişim kısıtlaması
  *
- * open/openat/creat'i sadece downloads dizinine kısıtlar; ABI >= 9'da
- * pathname Unix soketlerine connect'i de kısıtlar ve yalnız Tor'un
- * socks.sock inode'una dosya düzeyinde istisna tanır.
+ * open/openat/creat'i sadece downloads dizinine kısıtlar; ABI >= 4'te
+ * TCP bind/connect'i, ABI >= 10'da UDP bind/connect/send'i tümüyle
+ * reddeder; ABI >= 9'da pathname Unix soketlerine connect'i de kısıtlar
+ * ve yalnız Tor'un socks.sock inode'una dosya düzeyinde istisna tanır.
  * Config kökü salt-okunur; silme hakkı yalnız tor_data_<pid> dizinine
  * verilir (F3) — identity.key/salt/contacts.db config kökünden silinemez.
  * Kernel 5.13+ gerektirir. Desteklemiyorsa fail-closed
@@ -27,6 +28,20 @@
  * yalnız abi >= 9 ise handled'a eklenir. */
 #ifndef LANDLOCK_ACCESS_FS_RESOLVE_UNIX
 #define LANDLOCK_ACCESS_FS_RESOLVE_UNIX (1ULL << 16)
+#endif
+
+/* UDP ağ hakları ABI 10 (Linux 7.2). `handled_access_net` alanı 6.7'de
+ * geldiği için bu sabitleri yalnız alanın var olduğu header'larda
+ * tanımla; pre-6.7 header'da ne alan ne de bu bitler kullanılır. Bit
+ * değerleri upstream UAPI'de sabittir (BIND=1<<2, CONNECT_SEND=1<<3);
+ * runtime'da yalnız abi >= 10 ise handled'a eklenir. */
+#ifdef LANDLOCK_ACCESS_NET_BIND_TCP
+#ifndef LANDLOCK_ACCESS_NET_BIND_UDP
+#define LANDLOCK_ACCESS_NET_BIND_UDP (1ULL << 2)
+#endif
+#ifndef LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP
+#define LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP (1ULL << 3)
+#endif
 #endif
 
 /* ABI 1 temel haklar — REFER/TRUNCATE/IOCTL_DEV/RESOLVE_UNIX hariç
@@ -101,15 +116,19 @@ nox_ll_syscall_status_t landlock_syscall_status(int ret, int err);
 int landlock_abi_version(void);
 
 /**
- * landlock_open_unix_socket_fd — Bir pathname Unix soketini O_PATH ile aç.
+ * landlock_open_unix_socket_at — Bir pathname Unix soketini dirfd'e göre
+ * O_PATH ile aç ve kimliğini doğrula.
  *
- * @path: Soket yolu (ör. Tor socks.sock).
+ * @dirfd: Doğrulanmış dizin fd'si (üretimde tor_data_fd).
+ * @name:  Tek path bileşeni (ör. "socks.sock"); boş ad, '/', "." ve ".."
+ *         EINVAL ile reddedilir.
  *
- * O_PATH | O_NOFOLLOW | O_CLOEXEC ile açar; fstat ile S_ISSOCK ve
- * st_uid == geteuid() doğrular. Başarıda fd, hatada -1 (errno set).
- * Dönen fd yalnız Landlock kuralı için kullanılmalı, okuma/yazma için değil.
+ * openat(dirfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC) kullanır; fstat ile
+ * S_ISSOCK, st_uid == geteuid() ve st_nlink == 1 doğrular. Başarıda fd,
+ * hatada -1 (errno set). Dönen fd yalnız Landlock kuralı için kullanılmalı,
+ * okuma/yazma/connect için değil.
  */
-int landlock_open_unix_socket_fd(const char *path);
+int landlock_open_unix_socket_at(int dirfd, const char *name);
 
 /**
  * landlock_sandbox_init — Landlock sandbox'ı başlat.
@@ -121,13 +140,14 @@ int landlock_open_unix_socket_fd(const char *path);
  *                    generate_torrc). Silme kuralının tek anchor'ı:
  *                    READ_DIR|REMOVE_FILE|REMOVE_DIR. <0 ise fail-closed.
  * @socks_fd:         Tor socks.sock için O_PATH fd'si
- *                    (landlock_open_unix_socket_fd). ABI >= 9'da zorunlu;
+ *                    (landlock_open_unix_socket_at). ABI >= 9'da zorunlu;
  *                    ABI < 9'da yok sayılır (-1 geçilebilir).
  *
  * fd = anchor, path'e asla geri dönülmez (TOCTOU kapalı).
  * Sadece downloads (RW) + config (RO) + tor_data (silme) altında erişim
- * verilir; ABI >= 9'da ayrıca yalnız socks_fd inode'una RESOLVE_UNIX
- * istisnası tanınır.
+ * verilir; ABI >= 4'te TCP bind/connect, ABI >= 10'da UDP
+ * bind/connect/send default-deny'dir (net-port kuralı yok); ABI >= 9'da
+ * ayrıca yalnız socks_fd inode'una RESOLVE_UNIX istisnası tanınır.
  *
  * Return: NOX_OK veya NOX_ERR_CONFIG / NOX_ERR_LANDLOCK_UNSUPPORTED
  */

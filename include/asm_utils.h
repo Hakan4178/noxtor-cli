@@ -92,15 +92,14 @@ static inline bool cpu_has_shstk(void)
 /* ================================================================
  * CPU_HAS_IBT — Indirect Branch Tracking (CET-IBT) desteği
  *
- * Kod CPUID leaf 7, sub-leaf 0, EDX bit 20'yi okuyor; CET-IBT mimari
- * tanımında ise ECX bit 20'dir — bu uyumsuzluk ayrıca incelenmelidir.
+ * CPUID leaf 7, sub-leaf 0, ECX bit 20 (Intel SDM).
  * ENDBR64 landing pad gerektiren modda çalışır.
  * ================================================================ */
 static inline bool cpu_has_ibt(void)
 {
     uint32_t eax, ebx, ecx, edx;
     cpuid(7, 0, &eax, &ebx, &ecx, &edx);
-    return (edx >> 20) & 1U;
+    return (ecx >> 20) & 1U;
 }
 
 #else /* NOX_NO_X86_ASM */
