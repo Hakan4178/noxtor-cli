@@ -36,6 +36,5 @@ __pycache__/
 # Araç ve arşiv dizinleri
 *.opencode
 .opencode/
-memory-bank
 docs-priv
 /esbmc/

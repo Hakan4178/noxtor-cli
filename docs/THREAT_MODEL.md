@@ -35,7 +35,7 @@ If an assumption is false, the corresponding mitigation claim is void.
 |---|---|---|
 | A1 | **PIN entropy is user-responsible.** `crypto.c:180` derives `master_key` via Argon2id (`OPSLIMIT_MODERATE`/`MEMLIMIT_MODERATE`, 16-byte salt) — this slows brute-force but does **not** make a weak PIN strong. A 6-digit PIN (~20 bits) is crackable offline if `contacts.db` + salt file are seized; a 4-word diceware passphrase (~50 bits) or 12+ char mixed passphrase is the intended baseline. Weak PIN is a **user-risk, not a code bug** — document it as such and guide users accordingly (see guidance stub below). `[TODO: maintainer — confirm minimum PIN policy / warning UX on weak PIN]` | Seized DB decryptable offline; onion identity derivable (same `master_key` → `NOX_SUBKEY_ONION_SEED`). |
 | A2 | **libsodium, libsqlite3, libseccomp, Tor behave as documented.** No formal verification of these dependencies; supply-chain compromise is out-of-model except as noted in §4.5. | All crypto/DB/sandbox claims collapse. |
-| A3 | **Kernel ≥5.15 enforces seccomp-bpf + Landlock as implemented in `seccomp.c`/`landlock_sandbox.c` on the default Linux/x86 build.** The Android/arm64 build (`make android release`) deliberately omits both and relies on Android kernel/zygote seccomp + SELinux (§5.4); it keeps the same compiler/linker release hardening as the Linux build. F1 (pathname Unix `connect` restriction) additionally requires Landlock ABI 9 / Linux 7.1+; ABI 4-9 also gets TCP `bind`/`connect` default-deny, and ABI 10 / Linux 7.2+ adds UDP `bind`/`connect`/`send` default-deny (ABI 1-3: filesystem confinement only). F3 confines the config tree to `READ_FILE\|READ_DIR` and restricts deletion to the per-instance `tor_data_<pid>` directory (which also holds `torrc`). F5 is fail-closed: startup aborts on missing fds, an inactive sandbox, and config errors. On older or unsupported kernels the default is also abort; the only exception is an explicit `--allow-unsandboxed-fs`, and only when the probe returns `NOX_ERR_LANDLOCK_UNSUPPORTED` while the sandbox is not active (§5.4). | On unsupported kernels startup aborts unless `--allow-unsandboxed-fs` is explicitly given; on ABI 1-8 the sandbox can still reach pathname Unix services (D-Bus, ssh-agent, gpg-agent, docker.sock); on ABI 1-3 there is no Landlock network layer and on ABI 4-9 UDP is not default-denied; on Android the app-level Landlock guarantee is absent. |
+| A3 | **Kernel ≥5.15 enforces seccomp-bpf + Landlock as implemented in `seccomp.c`/`landlock_sandbox.c` on the default Linux/x86 build.** The Android/arm64 build (`make android release`) deliberately omits both and relies on Android kernel/zygote seccomp + SELinux (§5.4); it keeps the same compiler/linker release hardening as the Linux build. F1 (pathname Unix `connect` restriction) additionally requires Landlock ABI 9 / Linux 7.1+; ABI 4-9 also gets TCP `bind`/`connect` default-deny, and ABI 10 / Linux 7.2+ adds UDP `bind`/`connect`/`send` default-deny (ABI 1-3: filesystem confinement only). Missing network scope emits a visible `ağ kısıtı yok` warning; pre-6.7 UAPI headers fail the release build at compile time (`#error`). F3 confines the config tree to `READ_FILE\|READ_DIR` and restricts deletion to the per-instance `tor_data_<pid>` directory (which also holds `torrc`). F5 is fail-closed: startup aborts on missing fds, an inactive sandbox, and config errors. On older or unsupported kernels the default is also abort; the only exception is an explicit `--allow-unsandboxed-fs`, and only when the probe returns `NOX_ERR_LANDLOCK_UNSUPPORTED` while the sandbox is not active (§5.4). | On unsupported kernels startup aborts unless `--allow-unsandboxed-fs` is explicitly given; on ABI 1-8 the sandbox can still reach pathname Unix services (D-Bus, ssh-agent, gpg-agent, docker.sock); on ABI 1-3 there is no Landlock network layer and on ABI 4-9 UDP is not default-denied (warning + scope-accurate log); on Android the app-level Landlock guarantee is absent. |
 | A4 | **Tor provides anonymity; Noxtor adds no extra padding/cover traffic.** Message size/timing at Noxtor layer is visible to the guard as Tor cell volume/timing (§4.4). | Metadata minimization (§2) is aspirational until padding is added. |
 | A5 | **Device is clean at launch.** No pre-existing implant reading `argv`/env/PIN keystrokes, and `main.c:141` early-constructor hardening (`PR_SET_DUMPABLE`, `RLIMIT_CORE`, seccomp stage 1) runs before attacker-controlled code in the same process. A tiny `execve → constructor` window remains — treated as residual, not in-scope. `[TODO: verify constructor ordering vs. `LD_PRELOAD` / early ptrace]` | PIN/keystroke exfiltration before hardening. |
 | A6 | **Secure arena (`arena.c`) is mlock'd / `MADV_DONTDUMP` where available, and `sodium_memzero` + `strub` scrub keys on failure paths.** Swap-out and core-dump leakage are mitigated, not proven absent on all kernels. | Forensic RAM/swap recovery (see §4.3). |
@@ -156,14 +156,15 @@ assume. All routing below was traced to `event_loop.c`/`network.c` handlers.
      infer trusted structure instead of structure being passed explicitly
      by the caller.
 
-  4. **[LOW / partially verified] Format-string safety of caller sites.**
+  4. **[LOW / verified] Format-string safety of caller sites.**
      `ui_print_error`/`ui_print_system` take a `fmt` + varargs and pass
      straight to `vsnprintf`. Checked in `event_loop.c`: every call site
      there uses a literal format string with proper `%s` placeholders for
      peer-derived data (onion address, contact name, fingerprint) — no
      tainted data reaches the `fmt` parameter itself in this file.
-     `[TODO: verify main.c, stdin_handler.c, and remaining callers]` before
-     closing this out project-wide.
+     Verified project-wide 2026-12-19: all 59 `ui_print_*` call sites in
+     `stdin_handler.c` use literal format strings, and `main.c` has no
+     `ui_print_*` call sites.
 
   5. **[LOW, corrected after reviewing `event_loop.c`] `read_full`'s missing
      cumulative deadline does *not* apply to the peer-message path.**
@@ -364,8 +365,9 @@ assume. All routing below was traced to `event_loop.c`/`network.c` handlers.
   Snowflake reduce some traffic-fingerprinting surface at the bridge layer.
 - **Known gap:** no application-level padding or cover traffic; message
   timing/size at the Noxtor layer is not obfuscated beyond what Tor itself
-  provides. `[TODO: confirm]` whether Vanguards-equivalent guard-discovery
-  mitigations are planned/present.
+  provides. No Vanguards-equivalent guard-discovery settings are configured
+  in the generated torrc (checked 2026-12-19); guard handling is left to
+  Tor's defaults.
 
 ### 4.5 Supply-chain compromise
 - **Goal:** compromise Noxtor via a malicious dependency or build artifact
@@ -653,7 +655,7 @@ connection is peer-verified in `tor_verify_peer()` (`SO_PEERCRED` PID/UID)
 inside `socks5_connect()`. Proving that the excepted inode belongs to the
 expected Tor process remains a separate hardening slice. Covered by
 `tests/test_landlock_openat.c` (14/14), `tests/test_landlock_rights.c`
-(26/26) and `tests/test_landlock_gate.c` (107/107).
+(37/37) and `tests/test_landlock_gate.c` (107/107).
 **Consequence for future work:** any
 future feature that needs a *local* pathname Unix socket (e.g. a frontend
 IPC socket) must add that socket to the `RESOLVE_UNIX` exception list
@@ -688,6 +690,19 @@ non-`AF_UNIX` `socket()`, while Landlock covers descriptors opened before
 `restrict_self`. On ABI 4-9 the TCP layer applies but UDP is unrestricted
 by Landlock (seccomp still applies); future features that need UDP must
 add a `LANDLOCK_RULE_NET_PORT` exception.
+
+**Network confinement is never silently skipped.** On ABI < 4 (TCP) and
+ABI 4-9 (UDP), and when the UAPI header lacks `LANDLOCK_ACCESS_NET_*`,
+`landlock_sandbox_init` emits a visible `NOX_WARN("ağ kısıtı yok…")`
+message instead of silently reporting an active sandbox. `handled` and
+`handled_net` hex details and the network-scope success log are emitted
+only via `NOX_DEBUG` (compiled out of release builds), and that log reports
+only the layers actually handled: ABI 4-9 says TCP bind/connect is denied
+and UDP is unrestricted, never claiming UDP/`send` denial. A pre-6.7
+`linux/landlock.h` fails the release build (`-DNDEBUG`) with `#error`;
+debug builds continue with a compile-time `#warning` plus the runtime
+warning. `tests/test_landlock_rights.c` (37/37) covers the ABI scope
+matrix and init log regressions.
 
 **F3 applies on every supported ABI:** the config tree is mounted read-only
 (`READ_FILE|READ_DIR`), and deletion is confined to the per-instance
@@ -768,15 +783,15 @@ All hardening claims (stack protector, CET, `_FORTIFY_SOURCE`,
 build environment. Behavior on other distributions, older glibc
 (`_FORTIFY_SOURCE=3` requires glibc ≥2.35), or non-GCC compilers is not
 verified and may silently degrade hardening (see `architecture.md` hardening
-flags section). **Reference build (TODO: fill with actual `gcc --version` /
-`ldd --version` / `uname -r`):**
+flags section). **Reference build (measured 2026-12-19 on the reference
+machine):**
 
 | Component | Reference |
 |---|---|
-| GCC | e.g. 13.2.0 (Ubuntu 24.04) — `_FORTIFY_SOURCE=3` needs ≥2.35 |
-| glibc | e.g. 2.39 — older glibc silently downgrades to `_FORTIFY_SOURCE=2` |
-| Kernel | e.g. 6.8 — Landlock ABI v4 (6.7+); higher ABIs v5 6.10, v6 6.12, v7 6.15, v8 7.0, v9 7.1, v10 7.2 (UDP) feature-gated |
-| Binutils/linker | CET `shstk` needs `ld` with `z shstk` support |
+| GCC | 16.2.1 (Arch Linux) — `_FORTIFY_SOURCE=3` needs glibc ≥2.35 |
+| glibc | 2.44 — older glibc silently downgrades to `_FORTIFY_SOURCE=2` |
+| Kernel | 7.3.9-arch1-1 — Landlock ABI v4 (6.7+); higher ABIs v5 6.10, v6 6.12, v7 6.15, v8 7.0, v9 7.1, v10 7.2 (UDP) feature-gated |
+| Binutils/linker | GNU ld 2.47 — CET `shstk` needs `ld` with `z shstk` support |
 
 CET-SS is the one hardening claim that is additionally verified **at
 runtime on every start** (init 4b, `cet_shstk.c`): the kernel disables
@@ -957,9 +972,10 @@ Noxtor-verifiable property.
   file (most likely `stdin_handler.c`'s `/connect` handler, bypassing the
   table — which undercuts the "table is the single source of truth"
   design this file is built around), or the state is vestigial and should
-  be removed for clarity. `[TODO: verify in stdin_handler.c]` — same file
-  as the now-resolved TOFU-binding question below, so worth checking
-  in the same pass.
+  be removed for clarity. Verified 2026-12-19: no production code assigns
+  `ST_CONNECTING` (only `tests/test_sm_cleanup.c` sets it as a fixture
+  state), so the state is vestigial in production and its table rows are
+  unreachable there.
 - **[RESOLVED 2026-11-20 — E9] TOFU yes/no binding.** The original concern:
   whether the confirmation dispatches via `sm_dispatch_active()` (whichever
   slot is active) rather than the session that raised the prompt, letting a
@@ -1036,9 +1052,12 @@ Noxtor-verifiable property.
     existing atomics/mutexes are sufficient by their mere presence.
 - No TOFU/QR verification yet — first-contact key exchange currently has no
   out-of-band verification path, leaving a MITM window on initial connect.
-- `[TODO]` Clarify whether the timing-safety of comparison operations
-  (constant-time where it matters, e.g. any local auth/PIN if one exists)
-  has been reviewed.
+- **[REVIEWED 2026-12-19] Timing-safety of comparisons:** secret-dependent
+  comparisons use `sodium_memcmp` (17 call sites across the crypto, network,
+  file-transfer, arena, and handshake paths). The remaining plain `memcmp`
+  uses compare non-secret data (`.onion` suffix, own-address check, vendored
+  linenoise terminal strings). There is no PIN/local-auth comparison to
+  review.
 - **[RESOLVED — onion-key derivation]** Persistent hidden-service private key
   storage: see §4.3.3. No plaintext `onion.key` persists; identity is
   deterministically derived from `master_key` (`crypto_derive_onion_seed`

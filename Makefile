@@ -8,6 +8,7 @@
 #   make analyze      → -fanalyzer ile statik analiz
 #   make test         → testleri ASan/UBSan altında çalıştırır
 #   make TUI=1        → termbox2 arayüzü (varsayılan: ANSI_ONLY)
+#   make FD_AUDIT=1   → debug build'de Landlock öncesi fd dökümü (yalnız debug)
 #   make clean        → tüm üretilmiş dosyaları siler
 #
 # Gereksinimler:
@@ -117,6 +118,20 @@ else
     TUI_DEF := -DANSI_ONLY
 endif
 
+# Landlock öncesi fd denetimi — make FD_AUDIT=1 (yalnız debug build).
+# Tanım yalnız DEBUG_FLAGS'a eklenir; release/analyze hedefleriyle birlikte
+# istenirse net hata verilir (yoksa kod tarafındaki DEBUG+NOX_FD_AUDIT
+# guard'ı zaten derleme dışı bırakır).
+FD_AUDIT ?= 0
+ifeq ($(FD_AUDIT),1)
+    ifneq ($(filter release android _release_build analyze,$(MAKECMDGOALS)),)
+        $(error FD_AUDIT=1 yalnız debug build'de kullanılabilir (make / make debug / make test))
+    endif
+    FD_AUDIT_DEF := -DNOX_FD_AUDIT
+else
+    FD_AUDIT_DEF :=
+endif
+
 LIBS := $(LIBS_BASE)
 
 # ================================================================
@@ -197,7 +212,8 @@ DEBUG_FLAGS := \
     -fsanitize=signed-integer-overflow \
     -fno-sanitize-recover=all \
     -ftrivial-auto-var-init=zero \
-    -Wtrivial-auto-var-init
+    -Wtrivial-auto-var-init \
+    $(FD_AUDIT_DEF)
 
 # ================================================================
 # RELEASE BUILD (make release)
@@ -377,6 +393,10 @@ test: $(TEST_BINS)
 	if [ $$failed -eq 0 ] && [ -x $(TEST_DIR)/test_no_seccomp_build.sh ]; then \
 	    echo ">> NO_SECCOMP=1 build regresyonu (K-07/T-01)"; \
 	    $(TEST_DIR)/test_no_seccomp_build.sh || failed=1; \
+	fi; \
+	if [ $$failed -eq 0 ] && [ -x $(TEST_DIR)/test_landlock_old_header.sh ]; then \
+	    echo ">> Landlock eski-header kapısı (debug #warning / release #error)"; \
+	    $(TEST_DIR)/test_landlock_old_header.sh || failed=1; \
 	fi; \
 	[ $$failed -eq 0 ] && echo "=== Tüm testler başarılı ===" || exit 1
 

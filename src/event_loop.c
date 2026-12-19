@@ -32,6 +32,13 @@
 #include <assert.h>
 #include <sodium.h>
 
+#if defined(DEBUG) && defined(NOX_FD_AUDIT)
+#include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
+#endif
+
 /* ================================================================
  * PEER ARAMA YARDIMCILARI
  *
@@ -792,6 +799,138 @@ void process_peer_frames(struct peer_session *ps, struct app_state *state,
 
 #ifndef NOX_NO_LANDLOCK
 
+#if defined(DEBUG) && defined(NOX_FD_AUDIT)
+/* FD_AUDIT=1 (yalnız debug): Landlock kurulmadan hemen önce açık fd
+ * tablosunu /proc/self/fd üzerinden okuyup loglar. Teşhis amaçlıdır;
+ * hata durumunda yalnız log basar, startup'ı asla durdurmaz. */
+#define NOX_FD_AUDIT_TARGET_MAX 256
+#define NOX_FD_AUDIT_INITIAL_CAP ((size_t)16)
+#define NOX_FD_AUDIT_MAX_CAP ((size_t)4096)
+
+struct nox_fd_audit_ent {
+  int fd;
+  int cloexec;
+  int target_errno;
+  char target[NOX_FD_AUDIT_TARGET_MAX];
+};
+
+static int nox_fd_audit_cmp(const void *a, const void *b) {
+  const struct nox_fd_audit_ent *ea = a;
+  const struct nox_fd_audit_ent *eb = b;
+  return (ea->fd > eb->fd) - (ea->fd < eb->fd);
+}
+
+static void nox_fd_audit_dump_pre_landlock(void) {
+  int scan_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (scan_fd < 0) {
+    NOX_DEBUG(LOG_MOD_MAIN,
+              "pre-landlock fd dökümü: /proc/self/fd açılamadı (%s)",
+              strerror(errno));
+    return;
+  }
+
+  DIR *d = fdopendir(scan_fd);
+  if (!d) {
+    int saved_errno = errno;
+    close(scan_fd);
+    NOX_DEBUG(LOG_MOD_MAIN,
+              "pre-landlock fd dökümü: fdopendir başarısız (%s)",
+              strerror(saved_errno));
+    return;
+  }
+
+  struct nox_fd_audit_ent *ents = NULL;
+  size_t n = 0;
+  size_t cap = 0;
+  int scan_errno = 0;
+  bool alloc_failed = false;
+
+  for (;;) {
+    errno = 0;
+    struct dirent *e = readdir(d);
+    if (!e) {
+      if (errno != 0)
+        scan_errno = errno;
+      break;
+    }
+    if (e->d_name[0] == '.')
+      continue;
+
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(e->d_name, &end, 10);
+    if (errno != 0 || end == e->d_name || *end != '\0' || v < 0 ||
+        v > (long)INT_MAX)
+      continue;
+    int fd = (int)v;
+    if (fd == scan_fd)
+      continue;
+
+    if (n == cap) {
+      size_t new_cap =
+          (cap == 0) ? NOX_FD_AUDIT_INITIAL_CAP : cap * 2;
+      if (new_cap > NOX_FD_AUDIT_MAX_CAP || new_cap <= cap) {
+        alloc_failed = true;
+        break;
+      }
+      struct nox_fd_audit_ent *grown =
+          realloc(ents, new_cap * sizeof(*ents));
+      if (!grown) {
+        alloc_failed = true;
+        break;
+      }
+      ents = grown;
+      cap = new_cap;
+    }
+
+    struct nox_fd_audit_ent *ent = &ents[n];
+    ent->fd = fd;
+    int fdflags = fcntl(fd, F_GETFD);
+    ent->cloexec = (fdflags < 0)
+                       ? -1
+                       : ((fdflags & FD_CLOEXEC) != 0 ? 1 : 0);
+    ssize_t rl = readlinkat(scan_fd, e->d_name, ent->target,
+                            sizeof(ent->target) - 1);
+    if (rl < 0) {
+      ent->target[0] = '\0';
+      ent->target_errno = errno;
+    } else {
+      ent->target[(size_t)rl] = '\0';
+      ent->target_errno = 0;
+    }
+    n++;
+  }
+  closedir(d); /* scan_fd'yi de kapatır */
+
+  if (alloc_failed) {
+    NOX_DEBUG(LOG_MOD_MAIN,
+              "pre-landlock fd dökümü: bellek/limit nedeniyle liste kesildi");
+  }
+  if (scan_errno != 0) {
+    NOX_DEBUG(LOG_MOD_MAIN,
+              "pre-landlock fd dökümü: dizin okuma hatası (%s)",
+              strerror(scan_errno));
+  }
+
+  if (n > 1)
+    qsort(ents, n, sizeof(*ents), nox_fd_audit_cmp);
+
+  NOX_DEBUG(LOG_MOD_MAIN, "pre-landlock fd dökümü: %zu fd", n);
+  for (size_t i = 0; i < n; i++) {
+    const struct nox_fd_audit_ent *ent = &ents[i];
+    if (ent->target_errno != 0) {
+      NOX_DEBUG(LOG_MOD_MAIN,
+                "  fd=%d cloexec=%d -> <okunamadı: %s>",
+                ent->fd, ent->cloexec, strerror(ent->target_errno));
+    } else {
+      NOX_DEBUG(LOG_MOD_MAIN, "  fd=%d cloexec=%d -> %s",
+                ent->fd, ent->cloexec, ent->target);
+    }
+  }
+  free(ents);
+}
+#endif /* DEBUG && NOX_FD_AUDIT */
+
 static const struct nox_ll_gate_ops g_default_ll_gate_ops = {
   .abi_version = landlock_abi_version,
   .open_socks = landlock_open_unix_socket_at,
@@ -868,6 +1007,13 @@ bool event_loop_landlock_gate(struct app_state *state,
           "⚠ Landlock ABI < 9: pathname Unix soket bağlantıları "
           "kısıtlanamıyor (F1 açık). Tam koruma için Linux 7.1+ gerekir.");
     }
+
+    /* FD_AUDIT=1: gerçek Landlock init öncesi açık fd tablosunu dök.
+     * Fake ops'lu birim testlerde çalışmaz; yalnız teşhis amaçlıdır. */
+#if defined(DEBUG) && defined(NOX_FD_AUDIT)
+    if (ops == &g_default_ll_gate_ops)
+      nox_fd_audit_dump_pre_landlock();
+#endif
 
     ll_err = ops->sandbox_init(state->config_dir_fd,
                                state->downloads_dir_fd,

@@ -36,7 +36,6 @@
 #define NOX_CTRL_TIMEOUT_MS       5000
 #define NOX_BOOTSTRAP_TIMEOUT_MAX 3600
 #define NOX_CTRL_SOCK_WAIT_SEC    30
-#define NOX_CTRL_CONNECT_RETRIES  10
 
 #ifdef DEBUG
 /* Debug-only: SOCKS5 CONNECT yanıtı için ayrı timeout.
@@ -1018,9 +1017,18 @@ nox_err_t tor_verify_peer(int fd, pid_t expected_pid) {
  *   - connect() başarısızsa → soket henüz hazır değil, retry
  *   - connect() başarılıysa → bağlantı kuruldu; peer kimliği SO_PEERCRED
  *     ile doğrulanır (bulgu 2.1: "bağlantı var" ≠ "karşıdaki Tor").
- *     Peer tor_pid değilse retry yok — kesin hata (sahte soket). */
-static nox_err_t wait_for_control_socket(pid_t tor_pid, const char *socket_path,
-                                         int timeout_sec) {
+ *     Peer tor_pid değilse retry yok — kesin hata (sahte soket).
+ *
+ * UNIT TEST ERİŞİMİ (test_tor_peer) + tor_spawn kullanır. Başarıda
+ * doğrulanmış probe bağlantısının fd'si *fd_out'a yazılır; sahiplik
+ * çağırana geçer (çağıran asıl control kanalı olarak kullanır — ikinci
+ * connect yok, SO_PEERCRED kimliği bağlantıya connect anında mühürlü).
+ * Hata yollarında *fd_out -1 kalır ve probe fd içeride kapatılır. */
+nox_err_t wait_for_control_socket(pid_t tor_pid, const char *socket_path,
+                                  int timeout_sec, int *fd_out) {
+  if (!fd_out)
+    return NOX_ERR_CONFIG;
+  *fd_out = -1;
   const struct timespec probe_delay = {.tv_sec = 0, .tv_nsec = 100000000}; /* 100 ms */
   int max_tries = timeout_sec * 10;
 
@@ -1080,9 +1088,11 @@ static nox_err_t wait_for_control_socket(pid_t tor_pid, const char *socket_path,
       /* Bulgu 2.1: dinleyenin gerçekten spawn edilen Tor olduğunu kanıtla.
        * Mismatch'te retry yok — beklenen süreç hiç gelmeyecek. */
       nox_err_t peer_err = tor_verify_peer(probe_fd, tor_pid);
-      close(probe_fd);
-      if (peer_err != NOX_OK)
+      if (peer_err != NOX_OK) {
+        close(probe_fd);
         return peer_err;
+      }
+      *fd_out = probe_fd; /* sahiplik çağırana geçti */
       return NOX_OK;
     }
     close(probe_fd);
@@ -1218,10 +1228,12 @@ nox_err_t tor_spawn(struct app_state *state) {
   /* Parent — child'ın çökmediğini doğrula */
   NOX_INFO(LOG_MOD_NET, "Tor başlatıldı (PID=%d)", pid);
 
-  const struct timespec retry_delay = {.tv_sec = 1, .tv_nsec = 0};
-
-  /* Control soket dosyasını bekle (Tor async oluşturur) */
-  err = wait_for_control_socket(pid, socket_path, NOX_CTRL_SOCK_WAIT_SEC);
+  /* Control soket dosyasını bekle (Tor async oluşturur). Başarıda
+   * doğrulanmış probe bağlantısı doğrudan asıl control kanalı olur:
+   * ikinci connect yapılmaz, SO_PEERCRED kimliği o bağlantıya connect
+   * anında mühürlüdür (bulgu 2.1). */
+  int ctrl_fd = -1;
+  err = wait_for_control_socket(pid, socket_path, NOX_CTRL_SOCK_WAIT_SEC, &ctrl_fd);
   if (err != NOX_OK) {
     NOX_ERROR(LOG_MOD_NET,
               "control.sock dosyası oluşturulamadı veya Tor çöktü");
@@ -1230,62 +1242,7 @@ nox_err_t tor_spawn(struct app_state *state) {
     return NOX_ERR_TOR;
   }
 
-  NOX_INFO(LOG_MOD_NET, "Tor control soketi hazır");
-
-  /* Control port'a Unix domain socket ile bağlan */
-  int ctrl_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (ctrl_fd < 0) {
-    NOX_ERROR(LOG_MOD_NET, "ctrl socket oluşturulamadı");
-    /* A2 FIX: child orphan kalmasın */
-    tor_child_cleanup(pid);
-    return NOX_ERR_NET;
-  }
-
-  struct sockaddr_un addr = {
-      .sun_family = AF_UNIX,
-  };
-  /* socket_path NOX_PATH_MAX (511) kadar olabilir, sun_path 108 byte.
-   * tor_spawn() satır 638'de sun_path sınırını çoktan kontrol etti.
-   * Buradaki assert, o kontrol kaldırılırsa bile yakalar. */
-  size_t copy_len = strlen(socket_path);
-  assert(copy_len < NOX_PATH_MAX);
-  assert(copy_len < sizeof(addr.sun_path));  /* ≥108 olamaz — tor_spawn() reject etti */
-  memcpy(addr.sun_path, socket_path, copy_len);
-  addr.sun_path[copy_len] = '\0';
-
-  int connected = 0;
-  for (int retry = 0; retry < NOX_CTRL_CONNECT_RETRIES; retry++) {
-    if (g_shutdown) {
-      close(ctrl_fd);
-      /* A2 FIX: child orphan kalmasın */
-      tor_child_cleanup(pid);
-      return NOX_ERR_TOR;
-    }
-    if (connect(ctrl_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-      connected = 1;
-      break;
-    }
-    safe_nanosleep(&retry_delay);
-  }
-
-  if (!connected) {
-    NOX_ERROR(LOG_MOD_NET, "Tor control soketine bağlanılamadı");
-    close(ctrl_fd);
-    /* A2 FIX: child orphan kalmasın */
-    tor_child_cleanup(pid);
-    return NOX_ERR_TOR;
-  }
-
-  /* Bulgu 2.1: asıl control kanalı — cookie ve ADD_ONION özel anahtarı
-   * bu fd üzerinden gider; peer doğrulanmadan devam edilmez. */
-  err = tor_verify_peer(ctrl_fd, pid);
-  if (err != NOX_OK) {
-    NOX_ERROR(LOG_MOD_NET,
-              "Tor control soketi peer doğrulaması başarısız — bağlantı iptal");
-    close(ctrl_fd);
-    tor_child_cleanup(pid);
-    return err;
-  }
+  NOX_INFO(LOG_MOD_NET, "Tor control soketi hazır ve peer doğrulandı");
 
   /* A2 FIX: tor_pid YALNIZCA tam başarı sonrası atanır. Başarısız
    * yolların hepsinde child temizlendi (tor_child_cleanup) ve
@@ -1872,6 +1829,13 @@ nox_err_t socks5_connect(const char *onion_addr, uint16_t port,
     return NOX_ERR_PEER;
   }
 
+  /* A-2 FIX: onion biçim/checksum doğrulaması socket ve Tor greeting'inden
+   * önce — geçersiz adres için gereksiz socket/connect/round-trip yapılmaz. */
+  if (!validate_onion_address(onion_addr)) {
+    NOX_ERROR(LOG_MOD_NET, "socks5_connect: geçersiz onion adresi");
+    return NOX_ERR_ONION;
+  }
+
   struct timespec t0;
   clock_gettime(CLOCK_MONOTONIC, &t0);
   NOX_DEBUG(LOG_MOD_NET,
@@ -1936,13 +1900,6 @@ nox_err_t socks5_connect(const char *onion_addr, uint16_t port,
     NOX_ERROR(LOG_MOD_NET, "SOCKS5 greeting başarısız");
     close(fd);
     return NOX_ERR_NET;
-  }
-
-  /* A-2 FIX: Onion adres format doğrulaması */
-  if (!validate_onion_address(onion_addr)) {
-    NOX_ERROR(LOG_MOD_NET, "socks5_connect: geçersiz onion adresi");
-    close(fd);
-    return NOX_ERR_ONION;
   }
 
   size_t addr_len = strlen(onion_addr);

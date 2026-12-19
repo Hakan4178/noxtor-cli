@@ -133,6 +133,40 @@ static void test_resolve_unix_masking(void) {
           "abi9: subset invariant (F1-U3)");
 }
 
+static void test_net_scope_matrix(void) {
+    printf("\n== Ağ kapsamı ABI matrisi (kernel gerektirmez) ==\n");
+    nox_ll_net_rights_t r = nox_ll_net_rights_for_abi(1);
+
+#if NOX_LL_NET_RIGHTS_AVAILABLE
+    CHECK(r.macros_available, "net: LANDLOCK_ACCESS_NET_* makroları mevcut");
+    __u64 tcp_mask = LANDLOCK_ACCESS_NET_BIND_TCP |
+                     LANDLOCK_ACCESS_NET_CONNECT_TCP;
+    __u64 udp_mask = LANDLOCK_ACCESS_NET_BIND_UDP |
+                     LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP;
+
+    CHECK(!r.tcp && !r.udp && r.handled_net == 0,
+          "abi1: ağ kapsamı yok (handled_net=0)");
+    r = nox_ll_net_rights_for_abi(3);
+    CHECK(!r.tcp && !r.udp && r.handled_net == 0,
+          "abi3: ağ kapsamı yok (handled_net=0)");
+    r = nox_ll_net_rights_for_abi(4);
+    CHECK(r.tcp && !r.udp && r.handled_net == tcp_mask,
+          "abi4: yalnız TCP handled");
+    r = nox_ll_net_rights_for_abi(9);
+    CHECK(r.tcp && !r.udp && r.handled_net == tcp_mask,
+          "abi9: yalnız TCP (UDP kısıtsız)");
+    r = nox_ll_net_rights_for_abi(10);
+    CHECK(r.tcp && r.udp && r.handled_net == (tcp_mask | udp_mask),
+          "abi10: TCP+UDP handled");
+    r = nox_ll_net_rights_for_abi(11);
+    CHECK(r.tcp && r.udp && r.handled_net == (tcp_mask | udp_mask),
+          "abi11: TCP+UDP handled");
+#else
+    CHECK(!r.macros_available && !r.tcp && !r.udp && r.handled_net == 0,
+          "eski header: ağ kapsamı yok (uyarı yolu)");
+#endif
+}
+
 /* ── F1 yardımcıları ─────────────────────────────────────────────── */
 
 static int make_unix_listener(const char *path) {
@@ -338,6 +372,7 @@ static int run_integration(void) {
     char other_path[sizeof(((struct sockaddr_un *)0)->sun_path)] = {0};
     char hardbase_path[sizeof(((struct sockaddr_un *)0)->sun_path)] = {0};
     char regular_path[NOX_PATH_MAX] = {0};
+    char log_path[NOX_PATH_MAX] = {0};
     int dl_fd = -1, out_fd = -1, cfg_fd = -1, td_fd = -1;
     int socks_fd = -1, socks_listener = -1, control_listener = -1;
     int other_listener = -1, hard_listener = -1, hard_fd = -1;
@@ -351,6 +386,14 @@ static int run_integration(void) {
     if (!dl_dir || !out_dir || !cfg_dir) {
         printf("  [FAIL] mkdtemp başarısız (errno=%d)\n", errno);
         goto cleanup;
+    }
+    {
+        int nlog = snprintf(log_path, sizeof(log_path),
+                            "%s/landlock_init.log", out_dir);
+        if (nlog <= 0 || (size_t)nlog >= sizeof(log_path)) {
+            printf("  [FAIL] log yolu çok uzun\n");
+            goto cleanup;
+        }
     }
 
     /* fd'ler sandbox'tan ÖNCE açılmalı — sonrasında dış erişim yok */
@@ -521,6 +564,19 @@ static int run_integration(void) {
             fflush(stdout);
             _exit(2);
         }
+
+        /* Init loglarını parent'ın doğrulaması için dosyaya yönlendir;
+         * dosya sandbox ÖNCESİ açılır (sonradan open yasak). */
+        int log_fd = open(log_path,
+                          O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+        if (log_fd < 0 || dup2(log_fd, STDERR_FILENO) < 0) {
+            printf("  [FAIL] init log dosyası açılamadı (errno=%d %s)\n",
+                   errno, strerror(errno));
+            fflush(stdout);
+            _exit(1);
+        }
+        if (log_fd != STDERR_FILENO)
+            close(log_fd);
 
         nox_err_t err = landlock_sandbox_init(cfg_fd, dl_fd, td_fd, socks_fd);
         if (err == NOX_ERR_LANDLOCK_UNSUPPORTED) {
@@ -806,6 +862,48 @@ static int run_integration(void) {
     else
         printf("  [FAIL] entegrasyon child'ı hatalı çıktı (status=%d)\n", status);
 
+    /* ── Uyarı/log regresyonları: gerçek init çıktısını doğrula ── */
+    if (rc == 0) {
+        char log_buf[8192];
+        int lf = open(log_path, O_RDONLY | O_CLOEXEC);
+        ssize_t ln = (lf >= 0) ? read(lf, log_buf, sizeof(log_buf) - 1) : -1;
+        if (lf >= 0)
+            close(lf);
+        if (ln > 0)
+            log_buf[ln] = '\0';
+        else
+            log_buf[0] = '\0';
+
+        CHECK(strstr(log_buf, "handled=0x") != NULL &&
+              strstr(log_buf, "handled_net=0x") != NULL,
+              "init log: handled/handled_net hex");
+
+#if NOX_LL_NET_RIGHTS_AVAILABLE
+        if (abi >= 10) {
+            CHECK(strstr(log_buf, "TCP bind/connect reddedildi") != NULL &&
+                  strstr(log_buf, "UDP bind/connect/send reddedildi") != NULL,
+                  "ABI>=10: başarı logu TCP+UDP kapsamı");
+            CHECK(strstr(log_buf, "ağ kısıtı yok") == NULL,
+                  "ABI>=10: ağ kısıtı yok uyarısı yok");
+        } else if (abi >= 4) {
+            CHECK(strstr(log_buf, "TCP bind/connect reddedildi") != NULL &&
+                  strstr(log_buf, "UDP kısıtsız") != NULL &&
+                  strstr(log_buf, "UDP bind/connect/send reddedildi") == NULL,
+                  "ABI 4-9: log UDP'yi kısıtlı saymaz");
+            CHECK(strstr(log_buf, "ağ kısıtı yok") != NULL,
+                  "ABI 4-9: UDP ağ kısıtı yok uyarısı");
+        } else {
+            CHECK(strstr(log_buf, "ağ kısıtı yok") != NULL,
+                  "ABI<4: ağ kısıtı yok uyarısı");
+            CHECK(strstr(log_buf, "TCP bind/connect reddedildi") == NULL &&
+                  strstr(log_buf, "UDP bind/connect/send reddedildi") == NULL,
+                  "ABI<4: sahte ağ reddi logu yok");
+        }
+        CHECK(strstr(log_buf, "ağ bind/connect/send reddedildi") == NULL,
+              "eski yanıltıcı genel ağ logu yok");
+#endif
+    }
+
 cleanup:
     /* child'ın çıkarmadığı olası kalıntı dosyayı temizle */
     if (socks_fd >= 0) close(socks_fd);
@@ -821,6 +919,7 @@ cleanup:
     if (other_path[0] != '\0') (void)unlink(other_path);
     if (hardbase_path[0] != '\0') (void)unlink(hardbase_path);
     if (regular_path[0] != '\0') (void)unlink(regular_path);
+    if (log_path[0] != '\0') (void)unlink(log_path);
     if (out_fd >= 0) {
         (void)unlinkat(out_fd, "hard.sock", 0);
         (void)unlinkat(out_fd, "td_notdir", 0);
@@ -862,6 +961,7 @@ int main(void) {
     test_make_reg_always_present();
     test_abi_conditional_rights();
     test_resolve_unix_masking();
+    test_net_scope_matrix();
 
     int rc = run_integration();
 

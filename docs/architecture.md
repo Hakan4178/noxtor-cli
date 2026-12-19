@@ -910,9 +910,12 @@ içindeki `wanted & handled` yalnızca `allowed_access ⊆ handled_access_fs`
 invariant'ını sağlar ve `landlock_add_rule` EINVAL'ini önler. Bu bir
 kısıtlama garantisi değildir: `handled` dışındaki bir hak Landlock
 tarafından uygulanmaz. Örneğin ABI<3'te `TRUNCATE` kural maskesinden
-düşer, ama truncate hiç kısıtlanmaz; sandbox öncesi açılmış fd'ler de
-(F4) geriye dönük kapsanmaz. Ayrıntı: `src/landlock_sandbox.c` ve
-`include/landlock_sandbox.h` yorumları; `test_landlock_rights` **26/26**.
+düşer, ama truncate hiç kısıtlanmaz; `landlock_sandbox_init()` bu
+degraded modu sessizce geçmez, `NOX_WARN` ile tek satır açar
+(`ABI vN < 3 — TRUNCATE kısıtlanamıyor`; DEBUG'da `handled` hex ayrıntı
+satırı da basılır). Sandbox öncesi açılmış fd'ler de (F4) geriye dönük
+kapsanmaz. Ayrıntı: `src/landlock_sandbox.c` ve
+`include/landlock_sandbox.h` yorumları; `test_landlock_rights` **37/37**.
 
 **F1 ABI notu:** Pathname Unix `connect` kısıtı yalnız Landlock ABI ≥ 9
 (Linux 7.1+) ile etkindir. ABI < 9'da dosya sistemi sınırlaması çalışır,
@@ -930,7 +933,7 @@ yol/TOCTOU yüzeyini daraltır ve hardlink'li soketi reddeder; **Tor
 endpoint kimliğini kanıtlamaz** — gerçek SOCKS bağlantısının peer PID/UID
 doğrulaması `socks5_connect()`/`tor_verify_peer()` (`SO_PEERCRED`)
 tarafında kalır. Sözleşme testleri: `test_landlock_openat` **14/14**,
-`test_landlock_rights` **26/26**, `test_landlock_gate` **107/107**.
+`test_landlock_rights` **37/37**, `test_landlock_gate` **107/107**.
 
 **Landlock ağ katmanı (TCP ABI ≥ 4 / Linux 6.7+, UDP ABI ≥ 10 / Linux 7.2+):**
 `handled_access_net` ABI ≥ 4'te `LANDLOCK_ACCESS_NET_BIND_TCP |
@@ -949,8 +952,25 @@ TCP/UDP eklenirse `LANDLOCK_RULE_NET_PORT` ile port istisnası zorunludur.
 ABI < 4'te alan sıfır kalır; eski header'larda TCP makroları `#ifdef`,
 UDP makroları TCP makrosu varsa UAPI sabit değerleriyle fallback + `#ifdef`
 ile korunur (ABI < 10'da runtime'da eklenmez).
-`test_landlock_rights`, ABI ≥ 4'te TCP `connect`/`bind`, ABI ≥ 10'da
-UDP `bind`/`connect`/`sendto` → `EACCES` entegrasyonunu doğrular.
+
+**Sessiz düşme yok ve log gerçek kapsamı söyler (2026-12-19):**
+`nox_ll_net_rights_for_abi(abi)` ağ kapsamını saf olarak hesaplar (ABI < 4:
+TCP yok; ABI 4-9: UDP yok; ABI ≥ 10: TCP+UDP). Eksik kapsam dallarında
+`NOX_WARN("landlock: ağ kısıtı yok — ...")` basılır: ABI < 4'te TCP,
+ABI 4-9'da UDP (Linux 7.2+ gerekli), eski header'da `LANDLOCK_ACCESS_NET_*`
+makro yokluğu; `handled_net == 0` için ayrıca savunma amaçlı uyarı vardır.
+`handled` ve `handled_net` hex logu ile ağ kapsamı başarı logu yalnız
+`NOX_DEBUG` ile basılır; release'te `NOX_DEBUG` derlenmeden çıktığı için
+bu iki satır görünmez (release'te `sandbox aktif` özeti kalır). Ağ kapsamı
+logu yalnız gerçekten handled olan kapsamı yazar: ABI ≥ 10'da TCP
+bind/connect ve UDP bind/connect/send; ABI 4-9'da TCP bind/connect
+reddedilir ve **UDP kısıtsız** denir (UDP/send reddedildi denmez); ABI < 4'te
+sahte ağ reddi logu yoktur. Eski (pre-6.7) header'la release build (`-DNDEBUG`)
+`include/landlock_sandbox.h` içinde `#error` verir; debug build `#warning`
+ile devam eder ve runtime'da `ağ kısıtı yok` uyarısını basar.
+`test_landlock_rights` **37/37**: ABI kapsam matrisi (saf), ABI ≥ 4'te TCP
+`connect`/`bind`, ABI ≥ 10'da UDP `bind`/`connect`/`sendto` → `EACCES`
+entegrasyonu ve init log/uyarı regresyonlarını doğrular.
 
 **F5 fail-closed matrisi:** `landlock_fs_policy_decide()` (`src/landlock_sandbox.c`)
 eksik config/downloads fd'sini, `init OK` olmasına rağmen `!landlock_is_active()`
@@ -1125,7 +1145,7 @@ mapping kurmaz (fail-closed). `test_arena` 24/24.
 
 ## 11. Test Kapsamı
 
-### 11.1 Unit Testler (`make test` kapsamı: `tests/test_*.c` süitleri + CET stub + 4 e2e kapısı)
+### 11.1 Unit Testler (`make test` kapsamı: `tests/test_*.c` süitleri + CET stub + 5 e2e kapısı)
 
 | Test Dosyası | Test Sayısı | Kapsadığı Fonksiyonlar |
 |--------------|-------------|------------------------|
@@ -1143,7 +1163,7 @@ mapping kurmaz (fail-closed). `test_arena` 24/24.
 | `test_frame_queue_contract.c` | 8 | `arm_tx` fail-closed + EPOLLOUT ilgisi, **zeroize sızıntı kanıtı**, reset'te tx_seq monoton, peer izolasyonu, EINTR stresi |
 | `test_c1_text_paths.c` | 10 | TEXT kuyruklama, segmented AEAD sırası, kuyruk dolu/AGAIN, EPOLLOUT liveness |
 | `test_frontend.c` | 19 | Dispatch, FE_SYSTEM/FE_ERROR strip, TUI no-op |
-| `test_landlock_rights.c` | 26 | Landlock hak maskeleme + F1 RESOLVE_UNIX (openat anchor/nlink) + F3 config/tor_data + ABI≥4 TCP ve ABI≥10 UDP bind/connect/send (birim + entegrasyon) |
+| `test_landlock_rights.c` | 37 | Landlock hak maskeleme + F1 RESOLVE_UNIX (openat anchor/nlink) + F3 config/tor_data + ABI kapsam matrisi + ABI≥4 TCP ve ABI≥10 UDP bind/connect/send + init uyarı/log regresyonları (birim + entegrasyon) |
 | `test_landlock_gate.c` | 107 | ABI probe errno sınıflandırması + event loop Landlock kapısı fault-injection (fake ops; kernel gerektirmez) |
 | `test_landlock_openat.c` | 14 | `landlock_open_unix_socket_at()` sözleşmesi: tek bileşen ad, `O_PATH`/`O_NOFOLLOW`, `S_ISSOCK`/UID/`nlink`, symlink/hardlink reddi (kernel gerektirmez) |
 | `test_landlock_policy.c` | 14 | F5 fail-closed karar matrisi (kernel gerektirmez; Android build'inde de derlenir) |
@@ -1161,11 +1181,12 @@ mapping kurmaz (fail-closed). `test_arena` 24/24.
 | `test_seccomp_stage3.c` | 57 | AF_INET/INET6, clone, DNS, W^X, AF_NETLINK + **S-1 allowlist: 14 aile (AF_PPPOX, TIPC, IB, MCTP, RXRPC, LLC, IRDA, ISDN, SNA, PHONET, X25, DECnet, BRIDGE, ASH) + AF_UNIX tip varyantları** |
 | `test_sm_cleanup.c` | 15 | Durum makinesi cleanup yolları |
 | `test_state_machine_matrix.c` | 8 | Durum/olay matrisi ve geçiş sınırları |
-| `test_socks_peer.c` | 3 | SOCKS `SO_PEERCRED` doğrulaması |
+| `test_socks_peer.c` | 4 | SOCKS `SO_PEERCRED` doğrulaması + onion erken doğrulama |
 | `test_stdin.c` | 16 | Komut ayrıştırma, segmentasyon |
 | `test_time_expiry.c` | 6 | Zaman aşımı predikatları |
 | `test_tofu_epoch.c` | 11 | TOFU epoch/anahtar değişimi, bekleyen-peer'a karar bağlama, çoklu-pending'de kararsızlık |
-| `test_tor_peer.c` | 4 | Tor control `SO_PEERCRED` doğrulaması |
+| `test_tor_peer.c` | 9 | Tor control `SO_PEERCRED` doğrulaması + `wait_for_control_socket` fd devri/sızıntı yolları |
+| `test_tor_spawn_live.c` | 1 | Canlı `tor_spawn`: probe fd devri + peer re-verify + `AUTHENTICATE` (tor yoksa SKIP) |
 | `test_tx_order.c` | 3 | FILE/TEXT/METADATA wire sırası / nonce sırası |
 | `test_wire_hardening.c` | 9 | Wire format sertleştirmesi |
 
@@ -1191,6 +1212,10 @@ kalıcılığı, yanlış sıra reddi, `TAKEOWNERSHIP`/`DROPOWNERSHIP` ve
 `test_no_seccomp_build.sh` — K-07/T-01: kaynağı geçici dizine kopyalayıp
 gerçek `make NO_SECCOMP=1` build'ini koşar; link başarısı, libseccomp
 yokluğu ve `seccomp_policy_load` sembolünün çözülmesi doğrulanır.
+`test_landlock_old_header.sh` — sahte pre-6.7 `linux/landlock.h` ile
+`landlock_sandbox.c`'yi derler: debug (`-DDEBUG`) `#warning` ile geçer,
+release (`-DNDEBUG`) beklenen `#error` ile durur, Android/
+`NOX_NO_LANDLOCK` profili ağ kapısından etkilenmez.
 `test_seccomp.c` (make seccomp-test) — tüm seccomp kural dizisinin
 canlı testi (LSan kapalı, seccomp ptrace ile uyumsuz olduğundan).
 
@@ -1211,7 +1236,7 @@ uyumu; `TODO(IPC-SENDTO)`).
 
 `make test` bu nedenle exit 0 döner; kapsam: `tests/test_*.c` süitleri
 (legacy `test_seccomp.c` hariç) + `test_cet_shstk_no_x86_asm` stub ikilisi
-+ 4 e2e kapısı (detay: §11.4 / `docs/BUILD.md`).
++ 5 e2e kapısı (detay: §11.4 / `docs/BUILD.md`).
 
 ### 11.2 Formal Doğrulama (CBMC + ESBMC + ProVerif) — ESKİ / GEÇERSİZ
 
@@ -1278,7 +1303,7 @@ kampanyaları `fuzz_ctrl` 120 sn, `fuzz_stdin` 120 sn ve `fuzz_handshake`
 
 ```bash
 # Unit testler
-make test                    # test_*.c süitleri + CET stub + 4 e2e — exit 0, ASan+UBSan
+make test                    # test_*.c süitleri + CET stub + 5 e2e — exit 0, ASan+UBSan
                              # (kırmızı yok; C2/T-03/T-04/K-23/K-33/K-07-T-01/B1/B2a kapandı)
 make seccomp-test            # Seccomp canlı kural testi
 
@@ -1379,7 +1404,7 @@ noxtor-cli/
 │   ├── test_c1_text_paths.c # C1 TEXT/kuyruk/EPOLLOUT (10)
 │   ├── test_frontend.c      # Frontend dispatch + T-02 strip (19)
 │   ├── test_landlock_openat.c   # openat socks sözleşmesi (14)
-│   ├── test_landlock_rights.c # Landlock rights + F1/F3 + TCP/UDP (26)
+│   ├── test_landlock_rights.c # Landlock rights + F1/F3 + TCP/UDP + log (37)
 │   ├── test_landlock_policy.c # F5 fail-closed matrisi (14)
 │   ├── test_landlock_gate.c   # ABI errno + event loop kapısı (107)
 │   ├── test_log.c           # Log seviyesi (1)
@@ -1391,6 +1416,7 @@ noxtor-cli/
 │   ├── test_onion_bind.c    # Onion↔static key claim (13)
 │   ├── test_onion_derive.c  # Onion türetme unit tests (7)
 │   ├── test_no_seccomp_build.sh # NO_SECCOMP=1 build (K-07/T-01)
+│   ├── test_landlock_old_header.sh # eski header: debug #warning / release #error
 │   ├── test_onion_derive.sh # Onion e2e (determinizm + canlı Tor ADD_ONION)
 │   ├── test_pin.c           # PIN unit tests (12)
 │   ├── test_protocol_support.h # Ortak Noise/frame/fixture helper'ları
@@ -1399,12 +1425,13 @@ noxtor-cli/
 │   ├── test_seccomp_stage2.c # Stage 2 (41)
 │   ├── test_seccomp_stage3.c # Stage 3 (57)
 │   ├── test_sm_cleanup.c    # Durum makinesi cleanup (15)
-│   ├── test_socks_peer.c    # SOCKS SO_PEERCRED (3)
+│   ├── test_socks_peer.c    # SOCKS SO_PEERCRED + onion erken doğrulama (4)
 │   ├── test_stdin.c         # Komut/segmentasyon (16)
 │   ├── test_support.h       # Ortak saf test helper'ları (static inline)
 │   ├── test_time_expiry.c   # Zaman aşımı (6)
 │   ├── test_tofu_epoch.c    # TOFU epoch (11)
-│   ├── test_tor_peer.c      # Tor control SO_PEERCRED (4)
+│   ├── test_tor_peer.c      # Tor control SO_PEERCRED + wait fd devri (9)
+│   ├── test_tor_spawn_live.c # Canlı tor_spawn e2e (tor yoksa SKIP) (1)
 │   ├── test_tx_order.c      # FILE/TEXT/METADATA TX sırası (3)
 │   └── test_wire_hardening.c # Wire format sertleştirme (9)
 ├── fuzz/

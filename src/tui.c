@@ -195,7 +195,7 @@ void tui_print_welcome(struct app_state *state)
     ui_print_system(state, "╔══════════════════════════════════════╗");
     ui_print_system(state, "║       Noxtor — Anonymous Messenger   ║");
     ui_print_system(state, "╚══════════════════════════════════════╝");
-    ui_print_system(state, "");
+    ui_print_system(state, "%s", "");
     ui_print_system(state, " Komutlar:");
     ui_print_system(state, "   /addr               — .onion adresini göster");
     ui_print_system(state, "   /connect <onion>    — peer'a bağlan");
@@ -206,11 +206,11 @@ void tui_print_welcome(struct app_state *state)
     ui_print_system(state, "   /switch <isim>      — aktif sohbeti değiştir");
     ui_print_system(state, "   /disconnect         — bağlantıyı kes");
     ui_print_system(state, "   Ctrl+P              — çıkış");
-    ui_print_system(state, "");
+    ui_print_system(state, "%s", "");
     ui_print_system(state, " Gezinti: Tab=panel geçişi  ↑↓=seçim  PgUp/PgDn=kaydır");
 
     if (g_tui.contact_count == 0) {
-        ui_print_system(state, "");
+        ui_print_system(state, "%s", "");
         ui_print_system(state, " [!] Rehberinizde kayıtlı akran yok.");
         ui_print_system(state, "     /add <onion> <isim> ile ilk akranınızı ekleyin.");
     }

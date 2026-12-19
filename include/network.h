@@ -50,6 +50,13 @@ nox_err_t tor_authenticate(int ctrl_fd, const char *data_dir);
  * NOX_ERR_NET (getsockopt hatası). */
 nox_err_t tor_verify_peer(int fd, pid_t expected_pid);
 
+/* Control soketi bekleme + peer doğrulama (tor_spawn kullanır; UNIT TEST
+ * erişimi test_tor_peer). Başarıda doğrulanmış bağlantının fd'si
+ * *fd_out'a yazılır ve sahiplik çağırana geçer (ikinci connect yok);
+ * hata yollarında *fd_out -1 kalır, probe fd içeride kapatılır. */
+nox_err_t wait_for_control_socket(pid_t tor_pid, const char *socket_path,
+                                  int timeout_sec, int *fd_out);
+
 /* Bootstrap %100 olana kadar bekle */
 nox_err_t tor_wait_bootstrap(int ctrl_fd, int timeout_sec);
 
@@ -101,6 +108,7 @@ void tor_close_control_fd(struct app_state *state);
  * socks.sock yolu Tor AYAKTAYKEN aynı-UID saldırgan tarafından
  * unlink/rebind edilebilir; peer spawn edilen tor_pid değilse SOCKS
  * greeting'i BİLE gönderilmeden fail-closed dönülür.
+ * Geçersiz onion adresi socket/connect öncesi NOX_ERR_ONION ile reddedilir.
  * Hata: NOX_ERR_PEER (PID bilinmiyor veya peer uyuşmuyor).
  * ================================================================ */
 nox_err_t socks5_connect(const char *onion_addr, uint16_t port,

@@ -197,6 +197,37 @@ int landlock_open_unix_socket_at(int dirfd, const char *name) {
     return fd;
 }
 
+/* ── Ağ katmanı kapsamı — saf, kernel gerektirmez ──
+ * ABI < 4'te TCP, ABI 4-9'da UDP Landlock tarafından kısıtlanamaz;
+ * eski header'da LANDLOCK_ACCESS_NET_* makroları hiç yoktur. Çağıran
+ * bu sonucu hem handled_access_net'e hem de uyarı/başarı loglarına
+ * kaynak olarak kullanır. */
+nox_ll_net_rights_t nox_ll_net_rights_for_abi(int abi) {
+    nox_ll_net_rights_t r = {
+        .handled_net = 0,
+        .tcp = false,
+        .udp = false,
+        .macros_available = false,
+    };
+
+#if NOX_LL_NET_RIGHTS_AVAILABLE
+    r.macros_available = true;
+    if (abi >= 4) {
+        r.handled_net |= LANDLOCK_ACCESS_NET_BIND_TCP |
+                         LANDLOCK_ACCESS_NET_CONNECT_TCP;
+        r.tcp = true;
+    }
+    if (abi >= 10) {
+        r.handled_net |= LANDLOCK_ACCESS_NET_BIND_UDP |
+                         LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP;
+        r.udp = true;
+    }
+#else
+    (void)abi;
+#endif
+    return r;
+}
+
 /* ================================================================
  * landlock_sandbox_init
  *
@@ -337,26 +368,62 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
      * öncesi açılmış fd'lerin sonraki connect/bind/send çağrılarını da
      * kapatır. Gelecekte parent'a TCP/UDP gerekirse LANDLOCK_RULE_NET_PORT
      * ile port istisnası eklenmelidir. */
-    __u64 handled_net = 0;
-#if defined(LANDLOCK_ACCESS_NET_BIND_TCP) && \
-    defined(LANDLOCK_ACCESS_NET_CONNECT_TCP)
-    if (abi >= 4)
-        handled_net |= LANDLOCK_ACCESS_NET_BIND_TCP |
-                       LANDLOCK_ACCESS_NET_CONNECT_TCP;
-#endif
-#if defined(LANDLOCK_ACCESS_NET_BIND_TCP) && \
-    defined(LANDLOCK_ACCESS_NET_BIND_UDP) && \
-    defined(LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP)
-    if (abi >= 10)
-        handled_net |= LANDLOCK_ACCESS_NET_BIND_UDP |
-                       LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP;
-#endif
+    nox_ll_net_rights_t net = nox_ll_net_rights_for_abi(abi);
+    __u64 handled_net = net.handled_net;
+    bool net_warned = false;
+
+    if (!net.macros_available) {
+        NOX_WARN(LOG_MOD_MAIN,
+                 "landlock: ağ kısıtı yok — header'da LANDLOCK_ACCESS_NET_* "
+                 "makroları yok (eski linux/landlock.h), TCP/UDP kısıtlanmıyor");
+        net_warned = true;
+    } else {
+        if (!net.tcp) {
+            NOX_WARN(LOG_MOD_MAIN,
+                     "landlock: ağ kısıtı yok — ABI v%d < 4, TCP bind/connect "
+                     "kısıtlanmıyor (Linux 6.7+ gerekli)", abi);
+            net_warned = true;
+        }
+        if (!net.udp) {
+            NOX_WARN(LOG_MOD_MAIN,
+                     "landlock: ağ kısıtı yok — ABI v%d < 10, UDP "
+                     "bind/connect/send kısıtlanmıyor (Linux 7.2+ gerekli)",
+                     abi);
+            net_warned = true;
+        }
+    }
+    /* Savunma amaçlı: yukarıdaki dallar kapsanmamış olsa bile
+     * handled_net == 0 sessiz kalmamalı. */
+    if (!net_warned && handled_net == 0) {
+        NOX_WARN(LOG_MOD_MAIN,
+                 "landlock: ağ kısıtı yok — handled_net=0x%016llx",
+                 (unsigned long long)handled_net);
+    }
+
+    /* C-2: ABI < 3'te Landlock TRUNCATE hakkını tanımıyor; hak handled
+     * maskesinden düşer ama truncate gerçekten kısıtlanmaz. Degraded
+     * modu sessizce geçme — release'te tek satır, DEBUG'da ayrıntı
+     * satırı (handled=...) ile birlikte görünür. */
+    if (abi < 3) {
+        NOX_WARN(LOG_MOD_MAIN,
+                 "landlock: ABI v%d < 3 — TRUNCATE kısıtlanamıyor "
+                 "(degraded mod: truncate serbest, Linux 6.2+ gerekli)", abi);
+    }
+
+    /* handled/handled_net hex yalnız DEBUG'da loglanır; release'te
+     * NOX_DEBUG derlenmeden çıkar (release log gürültüsü yok). */
+    NOX_DEBUG(LOG_MOD_MAIN,
+              "landlock: handled=0x%016llx handled_net=0x%016llx "
+              "(abi=%d net_macros=%d tcp=%d udp=%d)",
+              (unsigned long long)handled,
+              (unsigned long long)handled_net,
+              abi, net.macros_available ? 1 : 0, net.tcp ? 1 : 0,
+              net.udp ? 1 : 0);
 
     struct landlock_ruleset_attr ruleset_attr = {
         .handled_access_fs = handled,
     };
-#if defined(LANDLOCK_ACCESS_NET_BIND_TCP) && \
-    defined(LANDLOCK_ACCESS_NET_CONNECT_TCP)
+#if NOX_LL_NET_RIGHTS_AVAILABLE
     ruleset_attr.handled_access_net = handled_net;
 #endif
 
@@ -543,10 +610,20 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
 
     close(ruleset_fd);
 
-    if (handled_net != 0)
-        NOX_INFO(LOG_MOD_MAIN,
-                 "landlock: ağ bind/connect/send reddedildi "
-                 "(net-port kuralı yok)");
+    /* Ağ kapsamı logu yalnız DEBUG'da; release'te sandbox aktif özeti kalır. */
+    if (net.tcp && net.udp) {
+        NOX_DEBUG(LOG_MOD_MAIN,
+                  "landlock: ağ katmanı — TCP bind/connect reddedildi; "
+                  "UDP bind/connect/send reddedildi (net-port kuralı yok)");
+    } else if (net.tcp) {
+        NOX_DEBUG(LOG_MOD_MAIN,
+                  "landlock: ağ katmanı — TCP bind/connect reddedildi; "
+                  "UDP kısıtsız (net-port kuralı yok)");
+    } else if (net.udp) {
+        NOX_DEBUG(LOG_MOD_MAIN,
+                  "landlock: ağ katmanı — UDP bind/connect/send reddedildi; "
+                  "TCP kısıtsız (net-port kuralı yok)");
+    }
 
     NOX_INFO(LOG_MOD_MAIN,
              "landlock: sandbox aktif — downloads RW + config RO + "

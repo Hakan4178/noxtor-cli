@@ -44,6 +44,28 @@
 #endif
 #endif
 
+/* Ağ hakları makro seti derleme zamanında eksiksiz mi? Fallback'ler
+ * yukarıda TCP header'ı varsa UDP'yi tamamlar; pre-6.7 header'da hiçbir
+ * LANDLOCK_ACCESS_NET_* makrosu yoktur. Release build bu durumda
+ * sessizce ağ kısıtı olmadan derlenmemeli (#error); debug build devam
+ * eder, landlock_sandbox_init() runtime'da "ağ kısıtı yok" uyarısı basar. */
+#if defined(LANDLOCK_ACCESS_NET_BIND_TCP) && \
+    defined(LANDLOCK_ACCESS_NET_CONNECT_TCP) && \
+    defined(LANDLOCK_ACCESS_NET_BIND_UDP) && \
+    defined(LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP)
+#define NOX_LL_NET_RIGHTS_AVAILABLE 1
+#else
+#define NOX_LL_NET_RIGHTS_AVAILABLE 0
+#endif
+
+#if !NOX_LL_NET_RIGHTS_AVAILABLE
+#  ifdef NDEBUG
+#    error "Release build requires Landlock network rights (LANDLOCK_ACCESS_NET_*; Linux 6.7+ / ABI 4+)"
+#  else
+#    warning "linux/landlock.h lacks Landlock network rights (LANDLOCK_ACCESS_NET_*); runtime network confinement disabled (release build fails at compile time)"
+#  endif
+#endif
+
 /* ABI 1 temel haklar — REFER/TRUNCATE/IOCTL_DEV/RESOLVE_UNIX hariç
  * (ABI'ye göre koşullu eklenir). Tek kaynak: landlock_sandbox.c hem
  * handled hem testler buradan türetir. */
@@ -79,6 +101,24 @@
  * Return:   allowed_access — her zaman handled'ın alt kümesi
  */
 __u64 nox_ll_compute_rule_rights(__u64 wanted, __u64 handled);
+
+/**
+ * nox_ll_net_rights_t — ABI'ye göre ağ katmanı kapsamı (saf, test edilebilir).
+ *
+ * handled_net: ruleset'e yazılacak handled_access_net bit maskesi.
+ * tcp / udp:   ilgili katmanın gerçekten handled olup olmadığı; NOX_DEBUG
+ *              ağ kapsamı logu ve uyarılar bu bayraklara göre seçilir
+ *              (ABI 4-9'da UDP yok; kapsam logu release'te basılmaz).
+ * macros_available: LANDLOCK_ACCESS_NET_* makro seti bu derlemede mevcut mu?
+ */
+typedef struct {
+    __u64 handled_net;
+    bool tcp;
+    bool udp;
+    bool macros_available;
+} nox_ll_net_rights_t;
+
+nox_ll_net_rights_t nox_ll_net_rights_for_abi(int abi);
 
 #endif /* !NOX_NO_LANDLOCK */
 
@@ -148,6 +188,10 @@ int landlock_open_unix_socket_at(int dirfd, const char *name);
  * verilir; ABI >= 4'te TCP bind/connect, ABI >= 10'da UDP
  * bind/connect/send default-deny'dir (net-port kuralı yok); ABI >= 9'da
  * ayrıca yalnız socks_fd inode'una RESOLVE_UNIX istisnası tanınır.
+ * Ağ kapsamı eksikse (ABI < 4 TCP, ABI 4-9 UDP veya eski header) sessiz
+ * düşülmez: NOX_WARN("ağ kısıtı yok…") basılır; NOX_DEBUG ağ kapsamı logu
+ * (release'te derlenmez) yalnız gerçekten handled olan TCP/UDP kapsamını
+ * söyler.
  *
  * Return: NOX_OK veya NOX_ERR_CONFIG / NOX_ERR_LANDLOCK_UNSUPPORTED
  */

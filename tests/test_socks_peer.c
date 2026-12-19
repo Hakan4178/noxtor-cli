@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * test_socks_peer.c — socks5_connect SO_PEERCRED doğrulaması.
  * Yanlış/geçersiz pid → NOX_ERR_PEER ve SOCKS greeting gönderilmez;
- * doğru pid → handshake tamamlanır.
+ * geçersiz onion → socket/connect öncesi NOX_ERR_ONION (dinleyiciye
+ * hiç bağlanılmaz); doğru pid → handshake tamamlanır.
  */
 #define _GNU_SOURCE
 #include "common.h"
@@ -237,7 +238,7 @@ static void cleanup_paths(const char *dir, const char *path) {
 /* Ortak akış: dinleyici child kur → senaryoyu koştur → sonucu topla.
  * Hüküm: dönüş değeri 1 ise tüm beklentiler tuttu. */
 static int run_case(const char *label, const char *onion, enum server_mode mode,
-                    pid_t expected_pid, int expect_ok) {
+                    pid_t expected_pid, nox_err_t expected_err) {
   char dir[64];
   char path[128];
   if (make_paths(dir, sizeof(dir), path, sizeof(path)) != 0) {
@@ -304,7 +305,7 @@ static int run_case(const char *label, const char *onion, enum server_mode mode,
     memset(&sr, 0, sizeof(sr));
     int res_ok = (read_exact_fd(res[0], &sr, sizeof(sr)) == 0);
 
-    int err_ok = expect_ok ? (err == NOX_OK) : (err == NOX_ERR_PEER);
+    int err_ok = (err == expected_err);
     int mode_ok = 0;
     if (mode == SRV_WATCH) {
       mode_ok = (sr.accepted == 1 && sr.bytes == 0);
@@ -315,11 +316,10 @@ static int run_case(const char *label, const char *onion, enum server_mode mode,
     }
 
     ok = err_ok && child_ok && res_ok && mode_ok;
-    printf("[%s] %s: err=%d (beklenen %s), accepted=%d, bytes=%zu, "
+    printf("[%s] %s: err=%d (beklenen %d), accepted=%d, bytes=%zu, "
            "handshake=%s\n",
-           ok ? "OK" : "FAIL", label, (int)err,
-           expect_ok ? "NOX_OK" : "NOX_ERR_PEER", sr.accepted, sr.bytes,
-           sr.handshake_ok ? "OK" : "yok");
+           ok ? "OK" : "FAIL", label, (int)err, (int)expected_err,
+           sr.accepted, sr.bytes, sr.handshake_ok ? "OK" : "yok");
     if (!child_ok)
       printf("       dinleyici exit=%d (beklenen 0)\n", exit_code_of(st));
     if (!res_ok)
@@ -350,16 +350,24 @@ int main(void) {
   make_onion(onion);
 
   int passed = 0;
-  const int total = 3;
+  const int total = 4;
 
   /* 1) Saldırgan dinleyici: peer pid != tor_pid → NOX_ERR_PEER + 0 byte. */
-  passed += run_case("yanlış PID", onion, SRV_WATCH, getpid(), 0);
+  passed += run_case("yanlış PID", onion, SRV_WATCH, getpid(), NOX_ERR_PEER);
 
   /* 2) expected_pid <= 0 → NOX_ERR_PEER, bağlantı denemesi yok. */
-  passed += run_case("PID<=0", onion, SRV_NO_CONNECT, 0, 0);
+  passed += run_case("PID<=0", onion, SRV_NO_CONNECT, 0, NOX_ERR_PEER);
 
   /* 3) Doğru PID → NOX_OK + handshake tamam (pozitif kontrol). */
-  passed += run_case("doğru PID", onion, SRV_HANDSHAKE, -1, 1);
+  passed += run_case("doğru PID", onion, SRV_HANDSHAKE, -1, NOX_OK);
+
+  /* 4) Geçersiz checksum → socket/connect öncesi NOX_ERR_ONION; dinleyici
+   * hiç bağlantı kabul etmez ve 0 byte görür (early validation regresyonu). */
+  char bad_onion[NOX_ONION_LEN + 1];
+  memcpy(bad_onion, onion, sizeof(bad_onion));
+  bad_onion[0] = (bad_onion[0] == 'a') ? 'b' : 'a';
+  passed += run_case("geçersiz onion (checksum)", bad_onion, SRV_NO_CONNECT,
+                     -1, NOX_ERR_ONION);
 
   printf("\nSonuç: %d/%d test başarılı\n", passed, total);
   return passed == total ? 0 : 1;

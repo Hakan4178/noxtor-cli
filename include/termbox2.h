@@ -781,7 +781,8 @@ int tb_wcwidth(uint32_t ch);
 
 #define send_num(rv, nbuf, n)                                                 \
     if_err_return((rv),                                                       \
-        bytebuf_nputs(&global.out, (nbuf), convert_num((n), (nbuf))))
+        bytebuf_nputs(&global.out, (nbuf),                                    \
+            (size_t)convert_num((n), (nbuf))))
 
 #define snprintf_or_return(rv, str, sz, fmt, ...)                             \
     do {                                                                      \
@@ -2297,8 +2298,8 @@ static int load_terminfo_from_path(const char *path, const char *term);
 static int read_terminfo_path(const char *path);
 static int parse_terminfo_caps(void);
 static int load_builtin_caps(void);
-static const char *get_terminfo_string(int16_t offsets_pos, int16_t offsets_len,
-    int16_t table_pos, int16_t table_size, int16_t index);
+static const char *get_terminfo_string(int offsets_pos, int offsets_len,
+    int table_pos, int table_size, int index);
 static int get_terminfo_int16(int offset, int16_t *val);
 static int wait_event(struct tb_event *event, int timeout);
 static int extract_event(struct tb_event *event);
@@ -2755,9 +2756,9 @@ int tb_utf8_char_to_unicode(uint32_t *out, const char *c) {
     if (*c == '\0') return 0;
 
     int i;
-    unsigned char len = tb_utf8_char_length(*c);
+    int len = tb_utf8_char_length(*c);
     unsigned char mask = utf8_mask[len - 1];
-    uint32_t result = c[0] & mask;
+    uint32_t result = (uint32_t)(unsigned char)c[0] & (uint32_t)mask;
     for (i = 1; i < len && c[i] != '\0'; ++i) {
         result <<= 6;
         result |= c[i] & 0x3f;
@@ -2795,10 +2796,10 @@ int tb_utf8_unicode_to_char(char *out, uint32_t c) {
     }
 
     for (i = len - 1; i > 0; --i) {
-        out[i] = (c & 0x3f) | 0x80;
+        out[i] = (char)((c & 0x3f) | 0x80);
         c >>= 6;
     }
-    out[0] = c | first;
+    out[0] = (char)(c | (uint32_t)first);
     out[len] = '\0';
 
     return len;
@@ -3299,7 +3300,11 @@ static int read_terminfo_path(const char *path) {
         return TB_ERR;
     }
 
-    size_t fsize = st.st_size;
+    if (st.st_size < 0) {
+        fclose(fp);
+        return TB_ERR;
+    }
+    size_t fsize = (size_t)st.st_size;
     char *data = (char *)tb_malloc(fsize);
     if (!data) {
         fclose(fp);
@@ -3328,7 +3333,7 @@ static int parse_terminfo_caps(void) {
 
     int16_t magic_number, nbytes_names, nbytes_bools, num_ints, num_offsets,
         nbytes_strings;
-    size_t nbytes_header = 6 * sizeof(int16_t);
+    const int nbytes_header = 6 * (int)sizeof(int16_t);
     // header[0] the magic number (octal 0432 or 01036)
     // header[1] the size, in bytes, of the names section
     // header[2] the number of bytes in the boolean section
@@ -3341,6 +3346,14 @@ static int parse_terminfo_caps(void) {
     get_terminfo_int16(3 * sizeof(int16_t), &num_ints);
     get_terminfo_int16(4 * sizeof(int16_t), &num_offsets);
     get_terminfo_int16(5 * sizeof(int16_t), &nbytes_strings);
+
+    // Header sizes are unsigned in the terminfo format; reject corrupt
+    // entries instead of letting negative values wrap into offsets.
+    if (nbytes_names < 0 || nbytes_bools < 0 || num_ints < 0 ||
+        num_offsets < 0 || nbytes_strings < 0)
+    {
+        return TB_ERR;
+    }
 
     // Legacy ints are 16-bit, extended ints are 32-bit
     const int bytes_per_int = magic_number == 01036 ? 4  // 32-bit
@@ -3360,7 +3373,7 @@ static int parse_terminfo_caps(void) {
 
     const int pos_str_table =
         pos_str_offsets +
-        (num_offsets * sizeof(int16_t)); // length of string offsets table
+        (num_offsets * (int)sizeof(int16_t)); // length of string offsets table
 
     // Load caps
     int i;
@@ -3409,8 +3422,8 @@ static int load_builtin_caps(void) {
     return TB_ERR_UNSUPPORTED_TERM;
 }
 
-static const char *get_terminfo_string(int16_t offsets_pos, int16_t offsets_len,
-    int16_t table_pos, int16_t table_size, int16_t index) {
+static const char *get_terminfo_string(int offsets_pos, int offsets_len,
+    int table_pos, int table_size, int index) {
     if (index >= offsets_len) {
         // An index beyond the offset table indicates absent
         // See `convert_strings` in tinfo `read_entry.c`
@@ -3418,7 +3431,7 @@ static const char *get_terminfo_string(int16_t offsets_pos, int16_t offsets_len,
     }
 
     int16_t table_offset;
-    int table_offset_offset = (int)offsets_pos + (index * (int)sizeof(int16_t));
+    int table_offset_offset = offsets_pos + (index * (int)sizeof(int16_t));
     if (get_terminfo_int16(table_offset_offset, &table_offset) != TB_OK) {
         // offset beyond end of terminfo entry
         // Truncated/corrupt terminfo entry?
@@ -3432,8 +3445,8 @@ static const char *get_terminfo_string(int16_t offsets_pos, int16_t offsets_len,
         return "";
     }
 
-    int str_offset = (int)table_pos + (int)table_offset;
-    if (str_offset >= (int)global.nterminfo) {
+    int str_offset = table_pos + (int)table_offset;
+    if (str_offset < 0 || (size_t)str_offset >= global.nterminfo) {
         // string beyond end of terminfo entry
         // Truncated/corrupt terminfo entry?
         return NULL;
@@ -3443,7 +3456,8 @@ static const char *get_terminfo_string(int16_t offsets_pos, int16_t offsets_len,
 }
 
 static int get_terminfo_int16(int offset, int16_t *val) {
-    if (offset < 0 || offset + sizeof(int16_t) > global.nterminfo) {
+    if (offset < 0 ||
+        (size_t)offset + sizeof(int16_t) > global.nterminfo) {
         *val = -1;
         return TB_ERR;
     }
@@ -3492,7 +3506,7 @@ static int wait_event(struct tb_event *event, int timeout) {
                 global.last_errno = errno;
                 return TB_ERR_READ;
             } else if (read_rv > 0) {
-                bytebuf_nputs(&global.in, buf, read_rv);
+                bytebuf_nputs(&global.in, buf, (size_t)read_rv);
             }
         }
 
@@ -3561,7 +3575,7 @@ static int extract_event(struct tb_event *event) {
         event->type = TB_EVENT_KEY;
         tb_utf8_char_to_unicode(&event->ch, in->buf);
         event->key = 0;
-        bytebuf_shift(in, tb_utf8_char_length(in->buf[0]));
+        bytebuf_shift(in, (size_t)tb_utf8_char_length(in->buf[0]));
         return TB_OK;
     }
 
@@ -3758,6 +3772,8 @@ static int extract_esc_mouse(struct tb_event *event) {
 
             break;
         }
+        default:
+            return TB_ERR;
     }
 
     if (buf_shift > 0) bytebuf_shift(in, buf_shift);
@@ -3976,9 +3992,9 @@ static int send_cursor_if(int x, int y) {
         return TB_OK;
     }
     send_literal(rv, "\x1b[");
-    send_num(rv, nbuf, y + 1);
+    send_num(rv, nbuf, (uint32_t)(y + 1));
     send_literal(rv, ";");
-    send_num(rv, nbuf, x + 1);
+    send_num(rv, nbuf, (uint32_t)(x + 1));
     send_literal(rv, "H");
     return TB_OK;
 }
@@ -4094,9 +4110,11 @@ static int cell_free(struct tb_cell *cell) {
 }
 
 static int cellbuf_init(struct cellbuf *c, int w, int h) {
-    c->cells = (struct tb_cell *)tb_malloc(sizeof(struct tb_cell) * w * h);
+    if (w < 0 || h < 0) return TB_ERR;
+    size_t ncells = (size_t)w * (size_t)h;
+    c->cells = (struct tb_cell *)tb_malloc(sizeof(struct tb_cell) * ncells);
     if (!c->cells) return TB_ERR_MEM;
-    memset(c->cells, 0, sizeof(struct tb_cell) * w * h);
+    memset(c->cells, 0, sizeof(struct tb_cell) * ncells);
     c->width = w;
     c->height = h;
     return TB_OK;

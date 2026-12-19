@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * test_tor_peer.c — tor_verify_peer (SO_PEERCRED).
+ * test_tor_peer.c — tor_verify_peer (SO_PEERCRED) + wait_for_control_socket.
  * Doğru child pid kabul; yanlış pid/geçersiz fd/socket olmayan fd ret.
+ * wait_for_control_socket: başarılı fd devri, mismatch/timeout/ölü-tor
+ * yollarında *fd_out=-1 ve fd sızıntısı yok (tor_spawn artık probe
+ * fd'sini doğrudan kullanır, ikinci connect yok).
  */
 #define _GNU_SOURCE
 #include "common.h"
 #include "network.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -61,6 +65,34 @@ static int connect_unix(const char *path) {
     return -1;
   }
   return fd;
+}
+
+/* Açık fd sayısı (/proc/self/fd) — sızıntı denetimi. Sayımın kendi
+ * DIR fd'si iki ölçümde de aynı şekilde dahil olduğundan karşılaştırma
+ * tutarlıdır. Hata → -1. */
+static int count_open_fds(void) {
+  DIR *d = opendir("/proc/self/fd");
+  if (!d)
+    return -1;
+  int n = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) != NULL) {
+    if (e->d_name[0] == '.')
+      continue;
+    n++;
+  }
+  closedir(d);
+  return n;
+}
+
+/* Canlı bekçi child: waitpid liveness kontrolleri için tor_pid taklidi. */
+static pid_t spawn_sleeper(void) {
+  pid_t child = fork();
+  if (child == 0) {
+    for (;;)
+      pause();
+  }
+  return child;
 }
 
 int main(void) {
@@ -162,6 +194,91 @@ int main(void) {
     printf("[FAIL] /dev/null açılamadı: %s\n", strerror(errno));
   }
 
+  /* 5) wait_for_control_socket başarısı: doğrulanmış fd çağırana devredilir
+   * (tor_spawn bunu asıl control kanalı yapar); kapatınca sızıntı yok. */
+  total++;
+  {
+    int before = count_open_fds();
+    int wfd = -1;
+    nox_err_t werr = wait_for_control_socket(listener, sock_path, 5, &wfd);
+    int during = count_open_fds();
+    int reverified = (wfd >= 0) ? (tor_verify_peer(wfd, listener) == NOX_OK) : 0;
+    if (wfd >= 0)
+      close(wfd);
+    int after = count_open_fds();
+    if (werr == NOX_OK && wfd >= 0 && reverified && during == before + 1 &&
+        after == before) {
+      printf("[OK] wait başarılı, fd devri+yeniden doğrulama OK, sızıntı yok\n");
+      passed++;
+    } else {
+      printf("[FAIL] wait devri hatalı (err=%d fd=%d reverify=%d fd %d/%d/%d)\n",
+             (int)werr, wfd, reverified, before, during, after);
+    }
+  }
+
+  /* 6) Mismatch: NOX_ERR_PEER, *fd_out=-1, probe fd kapatılır (sızıntı yok).
+   * Beklenen pid canlı bir child olmalı (sleeper); yoksa waitpid ECHILD
+   * ile connect'e varmadan döner. Dinleyici peer'ı sleeper değildir. */
+  total++;
+  {
+    pid_t sleeper = spawn_sleeper();
+    int before = count_open_fds();
+    int wfd = 12345;
+    nox_err_t werr = (sleeper > 0)
+        ? wait_for_control_socket(sleeper, sock_path, 5, &wfd)
+        : NOX_ERR_TOR;
+    int after = count_open_fds();
+    if (sleeper > 0) {
+      kill(sleeper, SIGKILL);
+      waitpid(sleeper, NULL, 0);
+    }
+    if (sleeper > 0 && werr == NOX_ERR_PEER && wfd == -1 && after == before) {
+      printf("[OK] mismatch NOX_ERR_PEER, fd devri yok, sızıntı yok\n");
+      passed++;
+    } else {
+      printf("[FAIL] mismatch hatalı (err=%d fd=%d fd %d->%d)\n",
+             (int)werr, wfd, before, after);
+    }
+  }
+
+  /* 7) Timeout: dinleyicisiz path (canlı listener pid'i liveness için),
+   * NOX_ERR_TIMEOUT, *fd_out=-1, sızıntı yok (~1 sn sürer) */
+  total++;
+  {
+    char nope[sizeof(dir) + 16];
+    snprintf(nope, sizeof(nope), "%s/nope.sock", dir);
+    int before = count_open_fds();
+    int wfd = 12345;
+    nox_err_t werr = wait_for_control_socket(listener, nope, 1, &wfd);
+    int after = count_open_fds();
+    if (werr == NOX_ERR_TIMEOUT && wfd == -1 && after == before) {
+      printf("[OK] timeout NOX_ERR_TIMEOUT, fd devri yok, sızıntı yok\n");
+      passed++;
+    } else {
+      printf("[FAIL] timeout hatalı (err=%d fd=%d fd %d->%d)\n",
+             (int)werr, wfd, before, after);
+    }
+  }
+
+  /* 8) Aşırı uzun path: NOX_ERR_CONFIG, *fd_out=-1, sızıntı yok */
+  total++;
+  {
+    char longpath[256];
+    memset(longpath, 'a', sizeof(longpath) - 1);
+    longpath[sizeof(longpath) - 1] = '\0';
+    int before = count_open_fds();
+    int wfd = 12345;
+    nox_err_t werr = wait_for_control_socket(listener, longpath, 5, &wfd);
+    int after = count_open_fds();
+    if (werr == NOX_ERR_CONFIG && wfd == -1 && after == before) {
+      printf("[OK] uzun path NOX_ERR_CONFIG, fd devri yok, sızıntı yok\n");
+      passed++;
+    } else {
+      printf("[FAIL] uzun path hatalı (err=%d fd=%d fd %d->%d)\n",
+             (int)werr, wfd, before, after);
+    }
+  }
+
   /* Temizlik: dinleyiciyi serbest bırak + dizini kaldır */
   char d = 'D';
   (void)write(done_pipe[1], &d, 1);
@@ -169,6 +286,30 @@ int main(void) {
   close(ready_pipe[0]);
   waitpid(listener, NULL, 0);
   unlink(sock_path);
+
+  /* 9) Ölü/reap edilmiş Tor pid: NOX_ERR_TOR, *fd_out=-1, sızıntı yok */
+  total++;
+  {
+    pid_t dead = spawn_sleeper();
+    if (dead > 0) {
+      kill(dead, SIGKILL);
+      waitpid(dead, NULL, 0);
+      int before = count_open_fds();
+      int wfd = 12345;
+      nox_err_t werr = wait_for_control_socket(dead, sock_path, 5, &wfd);
+      int after = count_open_fds();
+      if (werr == NOX_ERR_TOR && wfd == -1 && after == before) {
+        printf("[OK] ölü Tor pid NOX_ERR_TOR, fd devri yok, sızıntı yok\n");
+        passed++;
+      } else {
+        printf("[FAIL] ölü pid hatalı (err=%d fd=%d fd %d->%d)\n",
+               (int)werr, wfd, before, after);
+      }
+    } else {
+      printf("[FAIL] sleeper child fork edilemedi\n");
+    }
+  }
+
   rmdir(dir);
 
   printf("\nSonuç: %d/%d test başarılı\n", passed, total);
