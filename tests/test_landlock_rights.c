@@ -224,6 +224,60 @@ static int connect_unix(const char *path) {
     return rc;
 }
 
+/* Abstract AF_UNIX soket adresi: sun_path'in ilk baytı NUL, ardından ad. */
+static int make_abstract_listener(const char *name) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+
+    size_t len = strlen(name);
+    if (len == 0 || len >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        close(fd);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, name, len);
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + len);
+
+    if (bind(fd, (struct sockaddr *)&addr, alen) != 0 ||
+        listen(fd, 4) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+static int connect_unix_abstract(const char *name) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+
+    size_t len = strlen(name);
+    if (len == 0 || len >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        close(fd);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, name, len);
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + len);
+
+    int rc = connect(fd, (struct sockaddr *)&addr, alen);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
 /* ── Ağ katmanı yardımcıları (ABI >= 4) ───────────────────────────
  * Sandbox sonrası TCP connect/bind denemeleri. Kural eklenmediği için
  * beklenen sonuç EACCES'tir; seccomp bu testte yüklü değildir. */
@@ -376,7 +430,7 @@ static int run_integration(void) {
     int dl_fd = -1, out_fd = -1, cfg_fd = -1, td_fd = -1;
     int socks_fd = -1, socks_listener = -1, control_listener = -1;
     int other_listener = -1, hard_listener = -1, hard_fd = -1;
-    int regular_fd = -1, td_file_fd = -1;
+    int regular_fd = -1, td_file_fd = -1, cfg_file_fd = -1, dl_file_fd = -1;
     int rc = 1;
     int abi = -1;
     int tn = -1;
@@ -443,6 +497,17 @@ static int run_integration(void) {
     if (td_file_fd < 0) {
         printf("  [FAIL] td_notdir oluşturulamadı (errno=%d %s)\n",
                errno, strerror(errno));
+        goto cleanup;
+    }
+
+    /* config/downloads fd doğrulaması için normal dosya fd'leri */
+    cfg_file_fd = openat(out_fd, "cfg_notdir",
+                         O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
+    dl_file_fd = openat(out_fd, "dl_notdir",
+                        O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
+    if (cfg_file_fd < 0 || dl_file_fd < 0) {
+        printf("  [FAIL] config/downloads notdir fd'leri oluşturulamadı "
+               "(errno=%d %s)\n", errno, strerror(errno));
         goto cleanup;
     }
 
@@ -545,6 +610,17 @@ static int run_integration(void) {
     CHECK(run_init_expect_config_fail(cfg_fd, dl_fd, td_file_fd, socks_fd) == 0,
           "normal dosya td fd → init fail-closed (F3-N2)");
 
+    /* config/downloads fd doğrulaması: eksik veya dizin olmayan fd
+     * fail-closed olmalı (yanlış anchor tüm ağaca hak vermemeli). */
+    CHECK(run_init_expect_config_fail(-1, dl_fd, td_fd, socks_fd) == 0,
+          "config_dir_fd=-1 → init fail-closed");
+    CHECK(run_init_expect_config_fail(cfg_file_fd, dl_fd, td_fd, socks_fd) == 0,
+          "normal dosya config fd → init fail-closed");
+    CHECK(run_init_expect_config_fail(cfg_fd, -1, td_fd, socks_fd) == 0,
+          "downloads_dir_fd=-1 → init fail-closed");
+    CHECK(run_init_expect_config_fail(cfg_fd, dl_file_fd, td_fd, socks_fd) == 0,
+          "normal dosya downloads fd → init fail-closed");
+
     /* fork'tan önce stdout'u boşalt — child'ın fflush'i buffer'ı
      * iki kez basmasın (fork buffer'ı kopyalar) */
     fflush(stdout);
@@ -558,11 +634,32 @@ static int run_integration(void) {
     if (pid == 0) {
         /* ── child: sandbox'ı uygula ve doğrula ── */
         int failed = 0;
+        char abs_name[64] = {0};
+        int abs_listener = -1;
 
         if (!landlock_is_available()) {
             printf("  [SKIP] Landlock bu kernel'de yok (abi<1)\n");
             fflush(stdout);
             _exit(2);
+        }
+
+        /* Abstract Unix scope (ABI >= 6) testi: listener'ı sandbox
+         * ÖNCESİ oluştur — domain dışında kalmalı. */
+        if (abi >= 6) {
+            int an = snprintf(abs_name, sizeof(abs_name), "nox_ll_abs_%d",
+                              (int)getpid());
+            if (an <= 0 || (size_t)an >= sizeof(abs_name)) {
+                printf("  [FAIL] abstract soket adı üretilemedi\n");
+                fflush(stdout);
+                _exit(1);
+            }
+            abs_listener = make_abstract_listener(abs_name);
+            if (abs_listener < 0) {
+                printf("  [FAIL] abstract listener oluşturulamadı "
+                       "(errno=%d %s)\n", errno, strerror(errno));
+                fflush(stdout);
+                _exit(1);
+            }
         }
 
         /* Init loglarını parent'ın doğrulaması için dosyaya yönlendir;
@@ -799,6 +896,25 @@ static int run_integration(void) {
         }
 #endif
 
+        /* Abstract Unix scope: ABI >= 6'da domain dışı abstract sokete
+         * connect EPERM olmalı (pathname scope'tan farklı errno). */
+        if (abi >= 6) {
+            errno = 0;
+            int abs_rc = connect_unix_abstract(abs_name);
+            if (abs_rc < 0 && errno == EPERM) {
+                printf("  [ OK ] abstract Unix connect → EPERM (scope ABI>=6)\n");
+            } else {
+                printf("  [FAIL] abstract Unix connect engellenmedi "
+                       "(rc=%d errno=%d %s) — scope\n",
+                       abs_rc, errno, strerror(errno));
+                failed = 1;
+            }
+            close(abs_listener);
+            abs_listener = -1;
+        } else {
+            printf("  [SKIP] ABI < 6 — abstract Unix scope testi atlandı\n");
+        }
+
         /* F1: yalnız socks.sock'a connect serbest, control.sock EACCES */
         if (abi >= 9) {
             errno = 0;
@@ -843,6 +959,20 @@ static int run_integration(void) {
             failed = 1;
         } else {
             printf("  [ OK ] landlock_is_active() == true\n");
+        }
+
+        /* Başarısız yeni init çağrısı active bayrağını sıfırlamalı:
+         * eski başarılı init'in true değeri geride kalmamalı. */
+        errno = 0;
+        nox_err_t reinit_rc =
+            landlock_sandbox_init(cfg_fd, dl_fd, -1, socks_fd);
+        if (reinit_rc != NOX_ERR_CONFIG || landlock_is_active()) {
+            printf("  [FAIL] başarısız init sonrası active=false değil "
+                   "(rc=%d active=%d)\n",
+                   reinit_rc, (int)landlock_is_active());
+            failed = 1;
+        } else {
+            printf("  [ OK ] başarısız ikinci init → landlock_is_active() false\n");
         }
 
         fflush(stdout);
@@ -914,6 +1044,8 @@ cleanup:
     if (hard_listener >= 0) close(hard_listener);
     if (regular_fd >= 0) close(regular_fd);
     if (td_file_fd >= 0) close(td_file_fd);
+    if (cfg_file_fd >= 0) close(cfg_file_fd);
+    if (dl_file_fd >= 0) close(dl_file_fd);
     if (socks_path[0] != '\0') (void)unlink(socks_path);
     if (control_path[0] != '\0') (void)unlink(control_path);
     if (other_path[0] != '\0') (void)unlink(other_path);
@@ -923,6 +1055,8 @@ cleanup:
     if (out_fd >= 0) {
         (void)unlinkat(out_fd, "hard.sock", 0);
         (void)unlinkat(out_fd, "td_notdir", 0);
+        (void)unlinkat(out_fd, "cfg_notdir", 0);
+        (void)unlinkat(out_fd, "dl_notdir", 0);
     }
     if (dl_fd >= 0) (void)unlinkat(dl_fd, "probe.bin", 0);
 

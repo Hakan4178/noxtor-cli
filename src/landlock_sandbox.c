@@ -9,9 +9,10 @@
  * koşullu eklenir, tablo için landlock_sandbox_init'e bak).
  * ABI 4+ ile TCP bind/connect, ABI 10+ ile UDP bind/connect/send
  * tümüyle reddedilir (net-port kuralı yok); parent TCP/UDP kullanmaz,
- * Tor ayrı süreçtir. ABI 9+ ile pathname Unix soketlerine connect de
- * kısıtlanır; yalnız Tor'un socks.sock inode'una dosya düzeyinde istisna
- * tanınır.
+ * Tor ayrı süreçtir. ABI 6+ ile abstract Unix soketlere connect scope
+ * (ABSTRACT_UNIX_SOCKET) ile kısıtlanır; ABI 9+ ile pathname Unix
+ * soketlerine connect de kısıtlanır; yalnız Tor'un socks.sock inode'una
+ * dosya düzeyinde istisna tanınır.
  * Kernel desteklemiyorsa fail-closed: NOX_ERR_* döner, çağıran
  * (--allow-unsandboxed-fs yoksa) çıkmak zorundadır.
  *
@@ -114,7 +115,7 @@ nox_hardbool_t landlock_is_active(void) {
  * üst-bit gürültüsünü önler. Çekirdek bu argümanları zaten int/__u32
  * olarak keser (security/landlock/syscalls.c). */
 static inline int sys_landlock_create_ruleset(
-    const struct landlock_ruleset_attr *attr, size_t size, __u32 flags)
+    const struct nox_ll_ruleset_attr *attr, size_t size, __u32 flags)
 {
     return (int)syscall(__NR_landlock_create_ruleset, attr, (long)size,
                         (long)flags);
@@ -231,9 +232,8 @@ nox_ll_net_rights_t nox_ll_net_rights_for_abi(int abi) {
 /* ================================================================
  * landlock_sandbox_init
  *
- * @config_dir_fd:    config dizinin fd'si — RO (yalnız geçerlilik kontrolü)
- * @downloads_dir_fd: downloads dizinin fd'si — RW (yalnız geçerlilik kontrolü;
- *                    tip/sahiplik doğrulaması tor_data ve socks fd'lerinde yapılır)
+ * @config_dir_fd:    config dizinin fd'si — RO (fstat/S_ISDIR/UID doğrulanır)
+ * @downloads_dir_fd: downloads dizinin fd'si — RW (fstat/S_ISDIR/UID doğrulanır)
  * @tor_data_fd:      tor_data_<pid> dizinin fd'si — dar silme kuralı
  * @socks_fd:         socks.sock için O_PATH fd (ABI >= 9'da zorunlu)
  *
@@ -251,11 +251,59 @@ static nox_hardbool_t s_landlock_active = 0;
 
 nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
                                 int tor_data_fd, int socks_fd) {
+    /* Her init çağrısı aktiflik bayrağını sıfırlar; başarısız çağrı geride
+     * önceki başarılı init'in active=true değerini bırakmamalı. */
+    s_landlock_active = false;
+
     if (config_dir_fd < 0 || downloads_dir_fd < 0 || tor_data_fd < 0) {
         NOX_ERROR(LOG_MOD_MAIN,
                   "landlock: geçersiz dir fd (config=%d, downloads=%d, tor_data=%d)",
                   config_dir_fd, downloads_dir_fd, tor_data_fd);
         return NOX_ERR_CONFIG;
+    }
+
+    /* ── config/downloads fd doğrulaması ──
+     * Kural anchor'ları yalnız doğrulanmış dizin fd'leri olmalı; dosya veya
+     * başka UID'ye ait bir fd tüm ağaca erişim/silme anlamına gelmemeli. */
+    {
+        struct stat cfg_st;
+        if (fstat(config_dir_fd, &cfg_st) != 0) {
+            NOX_ERROR(LOG_MOD_MAIN, "landlock: config fd doğrulanamadı (%s)",
+                      strerror(errno));
+            return NOX_ERR_CONFIG;
+        }
+        if (!S_ISDIR(cfg_st.st_mode)) {
+            NOX_ERROR(LOG_MOD_MAIN,
+                      "landlock: config fd bir dizin değil (mode=0%o)",
+                      cfg_st.st_mode);
+            return NOX_ERR_CONFIG;
+        }
+        if (cfg_st.st_uid != geteuid()) {
+            NOX_ERROR(LOG_MOD_MAIN,
+                      "landlock: config dizini başka UID'ye ait (uid=%u, euid=%u)",
+                      (unsigned)cfg_st.st_uid, (unsigned)geteuid());
+            return NOX_ERR_CONFIG;
+        }
+    }
+    {
+        struct stat dl_st;
+        if (fstat(downloads_dir_fd, &dl_st) != 0) {
+            NOX_ERROR(LOG_MOD_MAIN, "landlock: downloads fd doğrulanamadı (%s)",
+                      strerror(errno));
+            return NOX_ERR_CONFIG;
+        }
+        if (!S_ISDIR(dl_st.st_mode)) {
+            NOX_ERROR(LOG_MOD_MAIN,
+                      "landlock: downloads fd bir dizin değil (mode=0%o)",
+                      dl_st.st_mode);
+            return NOX_ERR_CONFIG;
+        }
+        if (dl_st.st_uid != geteuid()) {
+            NOX_ERROR(LOG_MOD_MAIN,
+                      "landlock: downloads dizini başka UID'ye ait (uid=%u, euid=%u)",
+                      (unsigned)dl_st.st_uid, (unsigned)geteuid());
+            return NOX_ERR_CONFIG;
+        }
     }
 
     /* ── tor_data fd doğrulaması — her ABI'da zorunlu ──
@@ -352,12 +400,8 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
     __u64 handled = NOX_LL_BASE_RIGHTS;
     if (abi >= 2) handled |= LANDLOCK_ACCESS_FS_REFER;
     if (abi >= 3) handled |= LANDLOCK_ACCESS_FS_TRUNCATE;
-#ifdef LANDLOCK_ACCESS_FS_IOCTL_DEV
     if (abi >= 5) handled |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-#endif
-#ifdef LANDLOCK_ACCESS_FS_RESOLVE_UNIX
     if (abi >= 9) handled |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
-#endif
 
     /* ── Ağ katmanı (TCP ABI >= 4 / Linux 6.7+,
      *                  UDP ABI >= 10 / Linux 7.2+) ──
@@ -409,32 +453,38 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
                  "landlock: ABI v%d < 3 — TRUNCATE kısıtlanamıyor "
                  "(degraded mod: truncate serbest, Linux 6.2+ gerekli)", abi);
     }
+    if (abi < 6) {
+        NOX_WARN(LOG_MOD_MAIN,
+                 "landlock: ABI v%d < 6 — abstract Unix soket kısıtlaması yok "
+                 "(Linux 6.12+ gerekli)", abi);
+    }
 
-    /* handled/handled_net hex yalnız DEBUG'da loglanır; release'te
+    /* Yerel uyumlu struct: upstream ilk üç __u64 alanı (handled_access_fs,
+     * handled_access_net, scoped) ABI-stabil offset 0/8/16'dır. Eski
+     * header'larda net/scoped alanı yoksa da runtime ABI'ye göre bit
+     * gönderilebilir; kernel copy_struct_from_user, kendi struct'ını aşan
+     * sıfır trailing byte'ları kabul eder. ABI < 4'te handled_net,
+     * ABI < 6'da scoped sıfır kalır. */
+    __u64 scoped = 0;
+    if (abi >= 6)
+        scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
+
+    /* handled/handled_net/scoped hex yalnız DEBUG'da loglanır; release'te
      * NOX_DEBUG derlenmeden çıkar (release log gürültüsü yok). */
     NOX_DEBUG(LOG_MOD_MAIN,
               "landlock: handled=0x%016llx handled_net=0x%016llx "
-              "(abi=%d net_macros=%d tcp=%d udp=%d)",
+              "scoped=0x%016llx (abi=%d net_macros=%d tcp=%d udp=%d)",
               (unsigned long long)handled,
               (unsigned long long)handled_net,
+              (unsigned long long)scoped,
               abi, net.macros_available ? 1 : 0, net.tcp ? 1 : 0,
               net.udp ? 1 : 0);
 
-    struct landlock_ruleset_attr ruleset_attr = {
+    struct nox_ll_ruleset_attr ruleset_attr = {
         .handled_access_fs = handled,
+        .handled_access_net = handled_net,
+        .scoped = scoped,
     };
-#if NOX_LL_NET_RIGHTS_AVAILABLE
-    ruleset_attr.handled_access_net = handled_net;
-#endif
-
-    /* ABI v6+ ve LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET derleme zamanında
-     * mevcutsa: domain-dışı abstract unix soketlere connect'i kapat.
-     * Makro eski header'da yoksa bu koruma devre dışı kalır.
-     * Tüm soketlerimiz path-based (sun_path[0]=='/') */
-#ifdef LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
-    if (abi >= 6)
-        ruleset_attr.scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
-#endif
 
     int ruleset_fd = sys_landlock_create_ruleset(&ruleset_attr,
                                                   sizeof(ruleset_attr), 0);
@@ -555,7 +605,6 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
      * edildiği için socks.sock domain dışındadır; yalnız o inode'a
      * dosya düzeyinde istisna tanınır. control.sock/listen.sock için
      * kural YOK — onlar kapalı kalmalı. */
-#ifdef LANDLOCK_ACCESS_FS_RESOLVE_UNIX
     if (abi >= 9) {
         __u64 socks_allowed =
             nox_ll_compute_rule_rights(LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
@@ -586,7 +635,6 @@ nox_err_t landlock_sandbox_init(int config_dir_fd, int downloads_dir_fd,
                  "landlock: ABI v%d < 9 — pathname Unix connect kısıtlanmıyor "
                  "(F1 açık)", abi);
     }
-#endif /* LANDLOCK_ACCESS_FS_RESOLVE_UNIX */
 
     /* ── no_new_privs ayarla ──
      * Landlock'un çalışması için gerekli. */

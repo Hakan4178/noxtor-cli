@@ -1000,9 +1000,8 @@ bool event_loop_landlock_gate(struct app_state *state,
         return false;
       }
     } else if (ll_abi >= 1) {
-      NOX_WARN(LOG_MOD_MAIN,
-               "landlock: ABI v%d < 9 — pathname Unix connect kısıtlanmıyor "
-               "(F1 açık)", ll_abi);
+      /* Görünür TUI hatırlatması; NOX_WARN tek kaynağı olarak
+       * landlock_sandbox_init() içinde basılır (mükerrer uyarı yok). */
       ui_print_error(state,
           "⚠ Landlock ABI < 9: pathname Unix soket bağlantıları "
           "kısıtlanamıyor (F1 açık). Tam koruma için Linux 7.1+ gerekir.");

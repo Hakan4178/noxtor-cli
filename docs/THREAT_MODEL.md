@@ -35,7 +35,7 @@ If an assumption is false, the corresponding mitigation claim is void.
 |---|---|---|
 | A1 | **PIN entropy is user-responsible.** `crypto.c:180` derives `master_key` via Argon2id (`OPSLIMIT_MODERATE`/`MEMLIMIT_MODERATE`, 16-byte salt) — this slows brute-force but does **not** make a weak PIN strong. A 6-digit PIN (~20 bits) is crackable offline if `contacts.db` + salt file are seized; a 4-word diceware passphrase (~50 bits) or 12+ char mixed passphrase is the intended baseline. Weak PIN is a **user-risk, not a code bug** — document it as such and guide users accordingly (see guidance stub below). `[TODO: maintainer — confirm minimum PIN policy / warning UX on weak PIN]` | Seized DB decryptable offline; onion identity derivable (same `master_key` → `NOX_SUBKEY_ONION_SEED`). |
 | A2 | **libsodium, libsqlite3, libseccomp, Tor behave as documented.** No formal verification of these dependencies; supply-chain compromise is out-of-model except as noted in §4.5. | All crypto/DB/sandbox claims collapse. |
-| A3 | **Kernel ≥5.15 enforces seccomp-bpf + Landlock as implemented in `seccomp.c`/`landlock_sandbox.c` on the default Linux/x86 build.** The Android/arm64 build (`make android release`) deliberately omits both and relies on Android kernel/zygote seccomp + SELinux (§5.4); it keeps the same compiler/linker release hardening as the Linux build. F1 (pathname Unix `connect` restriction) additionally requires Landlock ABI 9 / Linux 7.1+; ABI 4-9 also gets TCP `bind`/`connect` default-deny, and ABI 10 / Linux 7.2+ adds UDP `bind`/`connect`/`send` default-deny (ABI 1-3: filesystem confinement only). Missing network scope emits a visible `ağ kısıtı yok` warning; pre-6.7 UAPI headers fail the release build at compile time (`#error`). F3 confines the config tree to `READ_FILE\|READ_DIR` and restricts deletion to the per-instance `tor_data_<pid>` directory (which also holds `torrc`). F5 is fail-closed: startup aborts on missing fds, an inactive sandbox, and config errors. On older or unsupported kernels the default is also abort; the only exception is an explicit `--allow-unsandboxed-fs`, and only when the probe returns `NOX_ERR_LANDLOCK_UNSUPPORTED` while the sandbox is not active (§5.4). | On unsupported kernels startup aborts unless `--allow-unsandboxed-fs` is explicitly given; on ABI 1-8 the sandbox can still reach pathname Unix services (D-Bus, ssh-agent, gpg-agent, docker.sock); on ABI 1-3 there is no Landlock network layer and on ABI 4-9 UDP is not default-denied (warning + scope-accurate log); on Android the app-level Landlock guarantee is absent. |
+| A3 | **Kernel ≥5.15 enforces seccomp-bpf + Landlock as implemented in `seccomp.c`/`landlock_sandbox.c` on the default Linux/x86 build.** The Android/arm64 build (`make android release`) deliberately omits both and relies on Android kernel/zygote seccomp + SELinux (§5.4); it keeps the same compiler/linker release hardening as the Linux build. Abstract Unix `connect` scope requires ABI 6 / Linux 6.12+; F1 (pathname Unix `connect` restriction) requires ABI 9 / Linux 7.1+. FS rights are ABI-gated (REFER 2, TRUNCATE 3, IOCTL_DEV 5, RESOLVE_UNIX 9); old `linux/landlock.h` UAPI bit fallbacks and a 24-byte ABI-stable `nox_ll_ruleset_attr` keep the runtime gates active. ABI 4-9 gets TCP `bind`/`connect` default-deny, and ABI 10 / Linux 7.2+ adds UDP `bind`/`connect`/`send` default-deny (ABI 1-3: no Landlock network layer). Missing network scope and ABI < 3/6/9 gaps emit visible warnings; pre-6.7 UAPI headers fail the release build at compile time (`#error`). F3 confines the config tree to `READ_FILE\|READ_DIR` and restricts deletion to the per-instance `tor_data_<pid>` directory (which also holds `torrc`). F5 is fail-closed: startup aborts on missing fds, an inactive sandbox, and config errors. `landlock_sandbox_init()` validates config/downloads/tor_data fds with `fstat`/`S_ISDIR`/own UID and clears the active flag on entry, so a failed re-init cannot leave stale active state. On older or unsupported kernels the default is also abort; the only exception is an explicit `--allow-unsandboxed-fs`, and only when the probe returns `NOX_ERR_LANDLOCK_UNSUPPORTED` while the sandbox is not active (§5.4). | On unsupported kernels startup aborts unless `--allow-unsandboxed-fs` is explicitly given; on ABI 1-5 abstract Unix services remain reachable, on ABI 1-8 pathname Unix services remain reachable (D-Bus, ssh-agent, gpg-agent, docker.sock); on ABI 1-3 there is no Landlock network layer and on ABI 4-9 UDP is not default-denied (warning + scope-accurate log); on Android the app-level Landlock guarantee is absent. |
 | A4 | **Tor provides anonymity; Noxtor adds no extra padding/cover traffic.** Message size/timing at Noxtor layer is visible to the guard as Tor cell volume/timing (§4.4). | Metadata minimization (§2) is aspirational until padding is added. |
 | A5 | **Device is clean at launch.** No pre-existing implant reading `argv`/env/PIN keystrokes, and `main.c:141` early-constructor hardening (`PR_SET_DUMPABLE`, `RLIMIT_CORE`, seccomp stage 1) runs before attacker-controlled code in the same process. A tiny `execve → constructor` window remains — treated as residual, not in-scope. `[TODO: verify constructor ordering vs. `LD_PRELOAD` / early ptrace]` | PIN/keystroke exfiltration before hardening. |
 | A6 | **Secure arena (`arena.c`) is mlock'd / `MADV_DONTDUMP` where available, and `sodium_memzero` + `strub` scrub keys on failure paths.** Swap-out and core-dump leakage are mitigated, not proven absent on all kernels. | Forensic RAM/swap recovery (see §4.3). |
@@ -638,6 +638,17 @@ auto-detection is deliberately not used, so Android-specific code cannot
 leak into it. Real arm64/bionic verification has not been performed on
 this host; `make android release` here exercises the macro profile only.
 
+**Abstract Unix scope requires ABI 6 / Linux 6.12+.** On ABI 6+ the
+ruleset sets `scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`, so
+`connect()` from inside the sandbox to an abstract `AF_UNIX` socket
+outside the domain fails with `EPERM` (pathname `RESOLVE_UNIX` denials
+use `EACCES`). On ABI 1-5 the scope is absent and `landlock_sandbox_init`
+emits a visible `ABI vN < 6 — abstract Unix soket kısıtlaması yok`
+warning; seccomp's `AF_UNIX` allowlist remains active, but abstract Unix
+services are not Landlock-confined. Integration coverage in
+`tests/test_landlock_rights.c` (**41/41**) creates the abstract listener
+before the sandbox and asserts `EPERM` on ABI ≥ 6.
+
 **F1 (pathname Unix `connect`) requires ABI 9 / Linux 7.1+.** ABI 1-8 still
 gets filesystem confinement, but `connect()` to pathname Unix sockets
 (D-Bus, ssh-agent, gpg-agent, docker.sock) is not restricted; a visible
@@ -655,7 +666,21 @@ connection is peer-verified in `tor_verify_peer()` (`SO_PEERCRED` PID/UID)
 inside `socks5_connect()`. Proving that the excepted inode belongs to the
 expected Tor process remains a separate hardening slice. Covered by
 `tests/test_landlock_openat.c` (14/14), `tests/test_landlock_rights.c`
-(37/37) and `tests/test_landlock_gate.c` (107/107).
+(41/41) and `tests/test_landlock_gate.c` (107/107).
+**Older UAPI headers and init hardening (2026-12-23):** old
+`linux/landlock.h` headers still get FS/scope bit fallbacks in
+`include/landlock_sandbox.h` (`REFER`, `TRUNCATE`, `IOCTL_DEV`,
+`RESOLVE_UNIX`, `SCOPE_ABSTRACT_UNIX_SOCKET`) and a 24-byte
+`struct nox_ll_ruleset_attr` (`handled_access_fs`/`_net`/`scoped` at
+offsets 0/8/16); runtime ABI gates add each bit only when supported
+(REFER ≥ 2, TRUNCATE ≥ 3, IOCTL_DEV ≥ 5, abstract scope ≥ 6,
+RESOLVE_UNIX ≥ 9). `landlock_sandbox_init()` validates config,
+downloads and `tor_data` fds with `fstat` + `S_ISDIR` + own UID (and
+`socks_fd` additionally `S_ISSOCK`/UID/`nlink == 1` on ABI 9+) and
+resets the active flag on entry, so a failed second init cannot leave a
+stale `landlock_is_active() == true`. The single F1 warning source is
+`landlock_sandbox_init()`; `event_loop_landlock_gate()` shows only the
+TUI `ui_print_error` on ABI < 9 (no duplicate `NOX_WARN`).
 **Consequence for future work:** any
 future feature that needs a *local* pathname Unix socket (e.g. a frontend
 IPC socket) must add that socket to the `RESOLVE_UNIX` exception list
@@ -694,15 +719,18 @@ add a `LANDLOCK_RULE_NET_PORT` exception.
 **Network confinement is never silently skipped.** On ABI < 4 (TCP) and
 ABI 4-9 (UDP), and when the UAPI header lacks `LANDLOCK_ACCESS_NET_*`,
 `landlock_sandbox_init` emits a visible `NOX_WARN("ağ kısıtı yok…")`
-message instead of silently reporting an active sandbox. `handled` and
-`handled_net` hex details and the network-scope success log are emitted
-only via `NOX_DEBUG` (compiled out of release builds), and that log reports
-only the layers actually handled: ABI 4-9 says TCP bind/connect is denied
-and UDP is unrestricted, never claiming UDP/`send` denial. A pre-6.7
-`linux/landlock.h` fails the release build (`-DNDEBUG`) with `#error`;
-debug builds continue with a compile-time `#warning` plus the runtime
-warning. `tests/test_landlock_rights.c` (37/37) covers the ABI scope
-matrix and init log regressions.
+message instead of silently reporting an active sandbox. `handled`,
+`handled_net` and `scoped` hex details and the network-scope success log
+are emitted only via `NOX_DEBUG` (compiled out of release builds), and
+release keeps only the `sandbox aktif` summary (no minimal release hex
+`NOX_INFO` line). That log reports only the layers actually handled:
+ABI 4-9 says TCP bind/connect is denied and UDP is unrestricted, never
+claiming UDP/`send` denial. A pre-6.7 `linux/landlock.h` fails the
+release build (`-DNDEBUG`) with `#error`; debug builds continue with a
+compile-time `#warning` plus the runtime warning.
+`tests/test_landlock_rights.c` (41/41) covers the ABI scope matrix,
+abstract Unix scope, config/downloads fd validation, failed-reinit
+active reset, and init log regressions.
 
 **F3 applies on every supported ABI:** the config tree is mounted read-only
 (`READ_FILE|READ_DIR`), and deletion is confined to the per-instance
@@ -790,7 +818,7 @@ machine):**
 |---|---|
 | GCC | 16.2.1 (Arch Linux) — `_FORTIFY_SOURCE=3` needs glibc ≥2.35 |
 | glibc | 2.44 — older glibc silently downgrades to `_FORTIFY_SOURCE=2` |
-| Kernel | 7.3.9-arch1-1 — Landlock ABI v4 (6.7+); higher ABIs v5 6.10, v6 6.12, v7 6.15, v8 7.0, v9 7.1, v10 7.2 (UDP) feature-gated |
+| Kernel | 7.3.9-arch1-1 — Landlock ABI v11; lower ABIs v1 5.13, v2 5.19, v3 6.2, v4 6.7 (TCP), v5 6.10, v6 6.12, v7 6.15, v8 7.0, v9 7.1, v10 7.2 (UDP) feature-gated |
 | Binutils/linker | GNU ld 2.47 — CET `shstk` needs `ld` with `z shstk` support |
 
 CET-SS is the one hardening claim that is additionally verified **at

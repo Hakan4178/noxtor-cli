@@ -3,12 +3,14 @@
  *
  * open/openat/creat'i sadece downloads dizinine kısıtlar; ABI >= 4'te
  * TCP bind/connect'i, ABI >= 10'da UDP bind/connect/send'i tümüyle
- * reddeder; ABI >= 9'da pathname Unix soketlerine connect'i de kısıtlar
- * ve yalnız Tor'un socks.sock inode'una dosya düzeyinde istisna tanır.
- * Config kökü salt-okunur; silme hakkı yalnız tor_data_<pid> dizinine
- * verilir (F3) — identity.key/salt/contacts.db config kökünden silinemez.
- * Kernel 5.13+ gerektirir. Desteklemiyorsa fail-closed
- * (landlock_sandbox_init NOX_ERR_* döner, sessiz devam yok).
+ * reddeder; ABI >= 6'da domain dışı abstract Unix soketlere connect'i
+ * kapatır (scope); ABI >= 9'da pathname Unix soketlerine connect'i de
+ * kısıtlar ve yalnız Tor'un socks.sock inode'una dosya düzeyinde istisna
+ * tanır. Config kökü salt-okunur; silme hakkı yalnız tor_data_<pid>
+ * dizinine verilir (F3) — identity.key/salt/contacts.db config kökünden
+ * silinemez. Eski linux/landlock.h UAPI bit fallback'leri runtime ABI
+ * kapılarıyla korunur. Kernel 5.13+ gerektirir. Desteklemiyorsa
+ * fail-closed (landlock_sandbox_init NOX_ERR_* döner, sessiz devam yok).
  */
 
 #ifndef PARANOID_LANDLOCK_SANDBOX_H
@@ -24,11 +26,48 @@
 #include <linux/landlock.h>
 
 /* Eski kernel header'larıyla derlenen binary yeni kernelde sessizce
- * korumasız kalmasın: sabit yoksa ABI 9 değerini tanımla. Runtime'da
- * yalnız abi >= 9 ise handled'a eklenir. */
+ * korumasız kalmasın: UAPI bit değerleri sabittir; makro yoksa fallback
+ * tanımla. Runtime'da yalnız ilgili ABI'ya ulaşılınca handled'a eklenir
+ * (ABI 2 REFER, 3 TRUNCATE, 5 IOCTL_DEV, 6 abstract Unix scope,
+ * 9 RESOLVE_UNIX). */
+#ifndef LANDLOCK_ACCESS_FS_REFER
+#define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
+#endif
+#ifndef LANDLOCK_ACCESS_FS_TRUNCATE
+#define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#endif
+#ifndef LANDLOCK_ACCESS_FS_IOCTL_DEV
+#define LANDLOCK_ACCESS_FS_IOCTL_DEV (1ULL << 15)
+#endif
 #ifndef LANDLOCK_ACCESS_FS_RESOLVE_UNIX
 #define LANDLOCK_ACCESS_FS_RESOLVE_UNIX (1ULL << 16)
 #endif
+#ifndef LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+#define LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)
+#endif
+
+/* `struct landlock_ruleset_attr` upstream'de genişleyen ilk üç alanı ABI
+ * sabitidir (offset 0/8/16): handled_access_fs, handled_access_net,
+ * scoped. Eski header'larda net/scoped alanları (veya net alanı) yoktur;
+ * kernel `copy_struct_from_user` kendi struct'ını aşan sıfır trailing
+ * byte'ları kabul eder, eksik alanları sıfırlar. Bu yüzden sabit üç
+ * alanlı yerel struct kullanılır: eski header'la derlenen binary de
+ * runtime ABI >= 6 olduğunda abstract Unix scope bitini gönderebilir.
+ * Statik assert'ler (aşağıda) alan offset'lerini ABI'ye sabitler. */
+struct nox_ll_ruleset_attr {
+    __u64 handled_access_fs;
+    __u64 handled_access_net;
+    __u64 scoped;
+};
+
+NOX_STATIC_ASSERT(sizeof(struct nox_ll_ruleset_attr) == 24,
+                  "landlock_ruleset_attr ilk 3 alan 24 byte");
+NOX_STATIC_ASSERT(offsetof(struct nox_ll_ruleset_attr, handled_access_fs) == 0,
+                  "handled_access_fs offset 0");
+NOX_STATIC_ASSERT(offsetof(struct nox_ll_ruleset_attr, handled_access_net) == 8,
+                  "handled_access_net offset 8");
+NOX_STATIC_ASSERT(offsetof(struct nox_ll_ruleset_attr, scoped) == 16,
+                  "scoped offset 16");
 
 /* UDP ağ hakları ABI 10 (Linux 7.2). `handled_access_net` alanı 6.7'de
  * geldiği için bu sabitleri yalnız alanın var olduğu header'larda
@@ -174,11 +213,14 @@ int landlock_open_unix_socket_at(int dirfd, const char *name);
  * landlock_sandbox_init — Landlock sandbox'ı başlat.
  *
  * @config_dir_fd:    config dizinin fd'si (O_DIRECTORY|O_NOFOLLOW, main:ensure_config_dir)
- *                    — salt-okunur (READ_FILE|READ_DIR). <0 ise fail-closed.
- * @downloads_dir_fd: downloads dizinin fd'si (O_DIRECTORY|O_NOFOLLOW)
+ *                    — salt-okunur (READ_FILE|READ_DIR). <0, dizin değil
+ *                    veya st_uid != geteuid() ise fail-closed.
+ * @downloads_dir_fd: downloads dizinin fd'si (O_DIRECTORY|O_NOFOLLOW); <0,
+ *                    dizin değil veya st_uid != geteuid() ise fail-closed.
  * @tor_data_fd:      tor_data_<pid> dizinin fd'si (O_DIRECTORY|O_NOFOLLOW,
  *                    generate_torrc). Silme kuralının tek anchor'ı:
- *                    READ_DIR|REMOVE_FILE|REMOVE_DIR. <0 ise fail-closed.
+ *                    READ_DIR|REMOVE_FILE|REMOVE_DIR. <0, dizin değil veya
+ *                    st_uid != geteuid() ise fail-closed.
  * @socks_fd:         Tor socks.sock için O_PATH fd'si
  *                    (landlock_open_unix_socket_at). ABI >= 9'da zorunlu;
  *                    ABI < 9'da yok sayılır (-1 geçilebilir).
@@ -186,12 +228,14 @@ int landlock_open_unix_socket_at(int dirfd, const char *name);
  * fd = anchor, path'e asla geri dönülmez (TOCTOU kapalı).
  * Sadece downloads (RW) + config (RO) + tor_data (silme) altında erişim
  * verilir; ABI >= 4'te TCP bind/connect, ABI >= 10'da UDP
- * bind/connect/send default-deny'dir (net-port kuralı yok); ABI >= 9'da
+ * bind/connect/send default-deny'dir (net-port kuralı yok); ABI >= 6'da
+ * domain dışı abstract Unix soketlere connect EPERM'dir; ABI >= 9'da
  * ayrıca yalnız socks_fd inode'una RESOLVE_UNIX istisnası tanınır.
  * Ağ kapsamı eksikse (ABI < 4 TCP, ABI 4-9 UDP veya eski header) sessiz
  * düşülmez: NOX_WARN("ağ kısıtı yok…") basılır; NOX_DEBUG ağ kapsamı logu
  * (release'te derlenmez) yalnız gerçekten handled olan TCP/UDP kapsamını
- * söyler.
+ * söyler. Eski header'da FS/scope bitleri fallback + runtime ABI kapısıyla
+ * yine uygulanır. Başarısız her çağrı `landlock_is_active()` false bırakır.
  *
  * Return: NOX_OK veya NOX_ERR_CONFIG / NOX_ERR_LANDLOCK_UNSUPPORTED
  */
@@ -217,7 +261,8 @@ nox_hardbool_t landlock_is_available(void);
 /**
  * landlock_is_active — Landlock gerçekten uygulandı mı? (hardened)
  *
- * landlock_sandbox_init() başarılı olduysa true döner.
+ * landlock_sandbox_init() başarılı olduysa true döner; her init çağrısı
+ * başlangıçta bayrağı false yapar, başarısız çağrı sonrası false kalır.
  *
  * Return: hardened true/false
  */
